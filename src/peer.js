@@ -1,193 +1,220 @@
 // ═══════════════════════════════════════════════════════════════════
-//  ÉTHER — Peer (WebRTC via PeerJS)
-//  Transport : WebRTC DataChannel (DTLS natif)
-//  E2E applicatif : ECDH P-256 + AES-GCM, clé dérivée par connexion
+//  ÉTHER — Liaisons (WebRTC via PeerJS)
+//  Une liaison directe par personne, plusieurs personnes en parallèle.
+//
+//  Ouverture : chacun envoie sa clé publique + un nombre aléatoire. Tout le
+//  reste est chiffré (ECDH P-256 → AES-GCM) et lié à ce nombre : une liaison
+//  n'est « prête » qu'après un premier message déchiffré, ce qui prouve que
+//  l'autre détient bien la clé privée et ne rejoue pas un ancien échange.
 // ═══════════════════════════════════════════════════════════════════
 
 import CONFIG from './config.js';
 import * as Crypto from './crypto.js';
 import * as Chunks from './chunks.js';
 
-let _peer         = null;
-let _conn         = null;
-let _sharedKey    = null;
-let _identity     = null;
-let _lastPeerId   = null;
-let _reconnecting = false;
+const DIAL_TIMEOUT = 15_000;
+const PING_EVERY   = 10_000;
+const DEAD_AFTER   = 90_000; // large : un onglet en arrière-plan ne parle qu'une fois par minute
 
-let _onReady      = () => {};
-let _onMessage    = () => {};
-let _onScreenshot = () => {};
-let _onDisconnect = () => {};
-let _onIncoming   = () => {};
-let _onReconnect  = () => {};
-let _onSecured    = () => {};
-let _onAlert      = () => {};
-let _onBurned     = () => {};
+let _peer     = null;
+let _identity = null;
+let _cb       = {};
+let _targets  = () => [];
+let _hiddenAt = 0;
 
-// ── Init ──────────────────────────────────────────────────────────────
+const _links   = new Map(); // id → Set<liaison>
+const _dialing = new Map(); // id → { promise, resolve, reject }
+const _retry   = new Map(); // id → { fails, next }
 
-function init(identity, cbs) {
-  _identity     = identity;
-  _onReady      = cbs.onReady      || _onReady;
-  _onMessage    = cbs.onMessage    || _onMessage;
-  _onScreenshot = cbs.onScreenshot || _onScreenshot;
-  _onDisconnect = cbs.onDisconnect || _onDisconnect;
-  _onIncoming   = cbs.onIncoming   || _onIncoming;
-  _onReconnect  = cbs.onReconnect  || _onReconnect;
-  _onSecured    = cbs.onSecured    || _onSecured;
-  _onAlert      = cbs.onAlert      || _onAlert;
-  _onBurned     = cbs.onBurned     || _onBurned;
-
+export function init(identity, callbacks, targets) {
+  _identity = identity;
+  _cb       = callbacks;
+  _targets  = targets;
   _boot();
+  setInterval(_dialMissing, 3000);
+  setInterval(_heartbeat, PING_EVERY);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { _hiddenAt = Date.now(); return; }
+    _wake(Date.now() - _hiddenAt > 30_000);
+  });
+  window.addEventListener('online', () => _wake(true));
+  // Fermeture de la page : prévenir tout de suite, au lieu de laisser les autres attendre une coupure
+  window.addEventListener('pagehide', () => {
+    _links.forEach(set => [...set].forEach(l => l.c.close()));
+    if (!_peer.destroyed) _peer.disconnect();
+  });
+  window.addEventListener('pageshow', e => { if (e.persisted) _wake(true); });
+}
+
+// ── Serveur de mise en relation ───────────────────────────────────────
+
+// Jeton stable pour l'onglet : après un rechargement, le serveur reconnaît
+// l'appareil au lieu de répondre « identifiant déjà pris ».
+function _token() {
+  try {
+    let t = sessionStorage.getItem('ether_token');
+    if (!t) { t = Crypto.randomHex(12); sessionStorage.setItem('ether_token', t); }
+    return t;
+  } catch { return Crypto.randomHex(12); }
 }
 
 function _boot() {
-  _peer = new Peer(_identity.id, {
-    host:   CONFIG.SIGNAL_HOST,
-    port:   CONFIG.SIGNAL_PORT,
-    path:   CONFIG.SIGNAL_PATH,
-    secure: CONFIG.SIGNAL_SECURE,
-    debug:  0,
+  const p = _peer = new Peer(_identity.id, {
+    host: CONFIG.SIGNAL_HOST, port: CONFIG.SIGNAL_PORT, path: CONFIG.SIGNAL_PATH,
+    secure: CONFIG.SIGNAL_SECURE, token: _token(), debug: 0,
   });
-
-  _peer.on('open',        () => { _onReady(); _tryAutoReconnect(); });
-  _peer.on('connection',  c  => { _wire(c); _onIncoming(c.peer); });
-  _peer.on('error',       err => {
-    if (err.type === 'unavailable-id') { location.reload(); return; }
+  p.on('open',       () => { _cb.onStatus('online'); _retry.clear(); _dialMissing(); });
+  p.on('connection', c  => _wire(c));
+  p.on('disconnected', () => {
+    _cb.onStatus('offline');
+    setTimeout(() => { if (p === _peer && !p.destroyed && p.disconnected) p.reconnect(); }, 2000);
+  });
+  p.on('error', err => {
+    if (err.type === 'peer-unavailable') {
+      const id = /(e-[0-9a-f]{20})/.exec(err.message || '')?.[1];
+      _dialing.get(id)?.reject(new Error('absent'));
+      return;
+    }
+    if (err.type === 'unavailable-id') _cb.onStatus('duplicate');
     console.warn('[peer]', err.type);
-  });
-  _peer.on('disconnected', () => {
-    setTimeout(() => { if (!_peer.destroyed) _peer.reconnect(); }, 2000);
+    setTimeout(() => { if (p === _peer && p.destroyed) _boot(); }, 5000);
   });
 }
 
-// ── Connexion sortante ────────────────────────────────────────────────
+// Retour au premier plan : iOS a pu couper les connexions sans prévenir
+function _wake(long) {
+  _retry.clear();
+  if (_peer.destroyed) _boot();
+  else if (_peer.disconnected) _peer.reconnect();
+  if (long) {
+    const since = Date.now();
+    _allReady().forEach(l => _write(l, { t: 'ping', r: 1 }).catch(() => {}));
+    setTimeout(() => _allReady().forEach(l => { if (l.seen < since) l.c.close(); }), 5000);
+  }
+  _dialMissing();
+}
 
-function connect(targetId) {
-  return new Promise((resolve, reject) => {
-    const c       = _peer.connect(targetId, { reliable: true, serialization: 'json' });
-    const timeout = setTimeout(() => reject(new Error('timeout')), 12000);
+// ── Liaisons ──────────────────────────────────────────────────────────
 
-    c.on('open', () => {
-      clearTimeout(timeout);
-      _lastPeerId = targetId;
-      _wire(c);
-      resolve();
+const _allReady = () => [..._links.values()].flatMap(s => [...s]).filter(l => l.ready);
+const _best     = id => [...(_links.get(id) || [])].reverse().find(l => l.ready && l.c.open);
+
+export const isLinked = id => !!_best(id);
+export const pubOf    = id => _best(id)?.pub || null;
+
+export function connect(id) {
+  if (_best(id)) return Promise.resolve();
+  if (_dialing.has(id)) return _dialing.get(id).promise;
+  if (!_peer || _peer.destroyed || !_peer.open) return Promise.reject(new Error('hors ligne'));
+
+  const c = _peer.connect(id, { reliable: true, serialization: 'json' });
+  if (!c) return Promise.reject(new Error('hors ligne'));
+  const d = {};
+  d.promise = new Promise((resolve, reject) => {
+    const end = fn => v => { clearTimeout(timer); _dialing.delete(id); fn(v); };
+    const timer = setTimeout(() => d.reject(new Error('timeout')), DIAL_TIMEOUT);
+    d.resolve = end(resolve);
+    d.reject  = end(err => { c.close(); reject(err); });
+  });
+  _dialing.set(id, d);
+  _wire(c);
+  return d.promise;
+}
+
+function _dialMissing() {
+  if (!_peer?.open || document.hidden) return;
+  const now = Date.now();
+  for (const id of _targets()) {
+    if (_best(id) || _dialing.has(id)) continue;
+    const r = _retry.get(id) || { fails: 0, next: 0 };
+    if (now < r.next) continue;
+    connect(id).then(() => _retry.delete(id), () => {
+      _retry.set(id, { fails: r.fails + 1, next: Date.now() + Math.min(60_000, 5000 * 1.6 ** r.fails) });
     });
-    c.on('error', err => { clearTimeout(timeout); reject(err); });
-  });
+  }
 }
 
-// ── Reconnexion auto ──────────────────────────────────────────────────
-
-function _tryAutoReconnect() {
-  if (!_lastPeerId || _reconnecting || isConnected()) return;
-  _reconnecting = true;
-
-  const attempt = (delay = 2000, tries = 0) => {
-    if (isConnected() || tries > 5) { _reconnecting = false; return; }
-    setTimeout(async () => {
-      try {
-        await connect(_lastPeerId);
-        _reconnecting = false;
-        _onReconnect();
-      } catch {
-        attempt(Math.min(delay * 1.5, 30_000), tries + 1);
-      }
-    }, delay);
-  };
-
-  attempt();
+function _heartbeat() {
+  for (const l of _allReady()) {
+    if (Date.now() - l.seen > DEAD_AFTER) l.c.close();
+    else _write(l, { t: 'ping' }).catch(() => {});
+  }
 }
 
-// ── Câblage connexion ─────────────────────────────────────────────────
+const _context = (from, to, nonce) => `x|${from}|${to}|${nonce}`;
 
 function _wire(c) {
-  // Une seule connexion active : l'ancienne (reconnexion) est fermée
-  if (_conn && _conn !== c) { const old = _conn; _conn = null; old.close(); }
-  _conn      = c;
-  _sharedKey = null;
+  const id = c.peer;
+  const l  = { c, id, ready: false, key: null, pub: null, nonce: Crypto.randomHex(16), theirNonce: null,
+               seen: Date.now(), queue: Promise.resolve() };
+  if (!_links.has(id)) _links.set(id, new Set());
+  _links.get(id).add(l);
   const assemble = Chunks.createAssembler();
 
-  c.on('data', async raw => {
-    if (_conn !== c) return; // données d'une connexion remplacée
+  // Traitement un par un : le déchiffrement est asynchrone, l'ordre doit rester
+  c.on('data', raw => {
+    l.seen = Date.now();
     const data = assemble(raw);
-    if (!data || !data.type) return;
-
-    if (data.type === 'pubkey') {
-      // L'identifiant d'un pair EST l'empreinte de sa clé publique : une clé qui
-      // ne correspond pas à l'identifiant appelé trahit une interception.
-      let ok = false;
-      try { ok = typeof data.key === 'string' && (await Crypto.pubToId(data.key)) === c.peer; } catch {}
-      if (!ok) {
-        _sharedKey = null;
-        _onAlert('La clé reçue ne correspond pas à l\'identifiant de ton contact. Connexion coupée : possible interception.');
-        c.close();
-        return;
-      }
-      _sharedKey = await Crypto.deriveSharedKey(_identity.privateKey, data.key);
-      _onSecured({ peerId: c.peer, code: await Crypto.safetyCode(_identity.pubKeyB64, data.key) });
-      return;
-    }
-    if (data.type === 'msg') {
-      if (!_sharedKey) return; // message arrivé avant la fin de l'échange de clé
-      let text;
-      try { text = await Crypto.decrypt(_sharedKey, data.text); } catch { return; }
-      const isImage = data.isImage === true;
-      if (isImage && !Crypto.isSafeImage(text)) return; // image externe refusée
-      _onMessage({ text, ttl: data.ttl, isImage, burn: data.burn === true,
-                   id: typeof data.id === 'string' ? data.id.slice(0, 64) : null });
-      return;
-    }
-    if (data.type === 'burned') {
-      if (typeof data.id === 'string') _onBurned(data.id);
-      return;
-    }
-    if (data.type === 'screenshot') {
-      _onScreenshot();
-    }
+    if (data) l.queue = l.queue.then(() => _read(l, data)).catch(e => console.warn('[liaison]', e?.message));
   });
 
-  const lost = () => {
-    if (_conn !== c) return; // ancienne connexion déjà remplacée
-    _conn = null; _sharedKey = null; _onDisconnect(); _tryAutoReconnect();
-  };
-  c.on('close', lost);
-  c.on('error', err => {
-    if (err?.type === 'message-too-big') { console.warn('[peer] message trop gros'); return; }
-    lost();
-  });
+  const hello = () => c.send({ type: 'pubkey', key: _identity.pubKeyB64, nonce: l.nonce });
+  if (c.open) hello(); else c.on('open', hello);
 
-  // Échange de clé publique — condition du chiffrement E2E de la connexion
-  const exchangeKey = () => {
-    const payload = { type: 'pubkey', key: _identity.pubKeyB64 };
-    if (c.open) c.send(payload);
-    else        c.on('open', () => c.send(payload));
-  };
-  exchangeKey();
+  c.on('close', () => _drop(l));
+  c.on('error', err => { if (err?.type !== 'message-too-big') c.close(); });
 }
 
-// ── Envoi ─────────────────────────────────────────────────────────────
-
-async function send(text, ttl, isImage = false, { burn = false, id = null } = {}) {
-  if (!_conn?.open) throw new Error('non connecté');
-  if (!_sharedKey)  throw new Error('échange de clé en cours');
-  const cipher = await Crypto.encrypt(_sharedKey, text);
-  for (const part of Chunks.split({ type: 'msg', text: cipher, ttl, isImage, burn, id }, 'text')) _conn.send(part);
+function _drop(l) {
+  const set = _links.get(l.id);
+  if (!set?.delete(l)) return;
+  if (!set.size) _links.delete(l.id);
+  if (l.ready && !_best(l.id)) _cb.onLost(l.id);
 }
 
-// Accusé de destruction d'un message à lecture unique
-function sendBurned(id) {
-  if (_conn?.open) _conn.send({ type: 'burned', id });
+async function _read(l, data) {
+  if (data.type === 'pubkey') {
+    if (l.key) return;
+    // L'identifiant d'une personne EST l'empreinte de sa clé publique
+    let ok = false;
+    try { ok = typeof data.key === 'string' && (await Crypto.pubToId(data.key)) === l.id; } catch {}
+    if (!ok) { _cb.onAlert('La clé reçue ne correspond pas à l\'identifiant de ton contact. Connexion coupée : possible interception.'); l.c.close(); return; }
+    if (typeof data.nonce !== 'string' || data.nonce.length > 64) {
+      _cb.onAlert('Ton contact utilise une ancienne version d\'ÉTHER : il doit fermer puis rouvrir l\'application.');
+      l.c.close(); return;
+    }
+    l.pub = data.key; l.theirNonce = data.nonce;
+    l.key = await Crypto.pairKey(_identity, data.key);
+    await _write(l, { t: 'hello', name: _cb.myName() });
+    return;
+  }
+  if (data.type !== 'x' || !l.key || typeof data.d !== 'string') return;
+
+  let msg;
+  try { msg = JSON.parse(await Crypto.decrypt(l.key, data.d, _context(l.id, _identity.id, l.nonce))); } catch { return; }
+  if (!msg || typeof msg !== 'object') return;
+
+  if (!l.ready) {
+    if (msg.t !== 'hello') return;
+    l.ready = true;
+    _dialing.get(l.id)?.resolve();
+    await _cb.onLink(l.id, msg.name);
+    return;
+  }
+  if (msg.t === 'ping') { if (msg.r) await _write(l, { t: 'ping' }); return; }
+  await _cb.onFrame(l.id, msg);
 }
 
-function sendScreenshot() {
-  if (_conn?.open) _conn.send({ type: 'screenshot' });
+async function _write(l, obj) {
+  const d = await Crypto.encrypt(l.key, JSON.stringify(obj), _context(_identity.id, l.id, l.theirNonce));
+  if (!l.c.open) throw new Error('non connecté');
+  for (const part of Chunks.split({ type: 'x', d }, 'd')) l.c.send(part);
 }
 
-function isConnected() { return !!_conn?.open && !!_sharedKey; }
-function getPeer()     { return _peer; }
-function disconnect()  { _lastPeerId = null; _conn?.close(); }
+export async function send(id, obj) {
+  const l = _best(id);
+  if (!l) throw new Error('non connecté');
+  await _write(l, obj);
+}
 
-export { init, connect, send, sendBurned, sendScreenshot, isConnected, getPeer, disconnect };
+export function drop(id) { [...(_links.get(id) || [])].forEach(l => l.c.close()); }

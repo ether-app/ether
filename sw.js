@@ -2,15 +2,15 @@
 // Utilise self.registration.scope pour fonctionner en sous-répertoire
 // (GitHub Pages : /ether/) comme en racine (localhost)
 
-const VERSION = 'ether-v1.6';
+const VERSION = 'ether-v1.7';
 
 self.addEventListener('install', e => {
   const scope = self.registration.scope;
   const ASSETS = [
     '', 'app.html', 'manifest.json',
     'src/style.css', 'src/config.js', 'src/crypto.js',
-    'src/storage.js', 'src/peer.js', 'src/ui.js',
-    'src/app.js', 'src/groups.js', 'src/chunks.js',
+    'src/store.js', 'src/peer.js', 'src/ui.js',
+    'src/app.js', 'src/sync.js', 'src/chunks.js',
   ].map(p => scope + p);
 
   e.waitUntil(

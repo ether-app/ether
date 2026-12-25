@@ -113,19 +113,42 @@ export async function deriveSharedKey(ourPrivateKey, theirPubKeyB64) {
   );
 }
 
-export async function encrypt(sharedKey, plaintext) {
+// Clé partagée avec un contact, gardée en mémoire (une seule dérivation par clé publique)
+const _pairKeys = new Map();
+export function pairKey(identity, theirPubB64) {
+  if (!_pairKeys.has(theirPubB64)) {
+    const p = deriveSharedKey(identity.privateKey, theirPubB64);
+    p.catch(() => _pairKeys.delete(theirPubB64));
+    _pairKeys.set(theirPubB64, p);
+  }
+  return _pairKeys.get(theirPubB64);
+}
+
+export function randomHex(bytes) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes))).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// `context` (facultatif) est authentifié sans être chiffré : le message devient
+// indéchiffrable s'il est rejoué ailleurs ou si ses métadonnées sont modifiées.
+function _gcm(iv, context) {
+  return context === undefined
+    ? { name: 'AES-GCM', iv }
+    : { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(context) };
+}
+
+export async function encrypt(sharedKey, plaintext, context) {
   const iv      = crypto.getRandomValues(new Uint8Array(12));
   const encoded = new TextEncoder().encode(plaintext);
-  const cipher  = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, sharedKey, encoded);
+  const cipher  = await crypto.subtle.encrypt(_gcm(iv, context), sharedKey, encoded);
   const out     = new Uint8Array(12 + cipher.byteLength);
   out.set(iv); out.set(new Uint8Array(cipher), 12);
   return bytesToB64(out);
 }
 
-export async function decrypt(sharedKey, b64) {
+export async function decrypt(sharedKey, b64, context) {
   const data      = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
   const decrypted = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: data.slice(0, 12) }, sharedKey, data.slice(12),
+    _gcm(data.slice(0, 12), context), sharedKey, data.slice(12),
   );
   return new TextDecoder().decode(decrypted);
 }
