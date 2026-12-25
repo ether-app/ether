@@ -9,6 +9,7 @@ import CONFIG from './config.js';
 export function showScreen(id) {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById(id).classList.add('active');
+  _fitPresence(); // non mesurable tant que l'écran était caché
 }
 
 // ── Accueil et profil ─────────────────────────────────────────────────
@@ -107,7 +108,17 @@ export function setPresence(people) {
   box.innerHTML = '';
   if (!people.length) box.textContent = 'En attente des invités';
   people.forEach(p => box.appendChild(_el('span', 'who' + (p.on ? ' on' : ''), p.name)));
+  if (people.length) box.appendChild(_el('span', 'count', `${people.filter(p => p.on).length}/${people.length} en ligne`));
+  _fitPresence();
 }
+
+// Les prénoms s'ils tiennent dans l'en-tête, sinon un simple compte
+function _fitPresence() {
+  const box = document.getElementById('presence');
+  box.classList.remove('compact');
+  box.classList.toggle('compact', box.scrollWidth > box.clientWidth + 1);
+}
+addEventListener('resize', _fitPresence); // téléphone plié, déplié ou tourné
 
 // ── Messages ──────────────────────────────────────────────────────────
 
