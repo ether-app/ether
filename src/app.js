@@ -124,6 +124,7 @@ const _people = conv => (Store.group(conv) ? Object.keys(Store.group(conv).membe
 const _title  = conv => Store.group(conv)?.name || _nameOf(conv);
 
 function _delivery(m) {
+  if (m.via) return ''; // message rendu : les accusés d'origine sont perdus
   if (m.from !== _identity.id || m.burn) return '';
   if (!m.to) return m.have.length ? '✓ reçu' : 'en attente';
   const n = m.to.filter(id => m.have.includes(id)).length;
@@ -132,7 +133,7 @@ function _delivery(m) {
 
 function _view(m) {
   const mine = m.from === _identity.id;
-  return { ...m, mine, delivery: _delivery(m), who: mine || !m.to ? '' : _nameOf(m.from) + (m.via && m.via !== m.from ? ` · transmis par ${_nameOf(m.via)}` : '') };
+  return { ...m, mine, delivery: _delivery(m), who: (mine && !m.via) || !m.to ? '' : (mine ? 'Toi' : _nameOf(m.from)) + (m.via && m.via !== m.from ? ` · transmis par ${_nameOf(m.via)}` : '') };
 }
 
 function _home() {
