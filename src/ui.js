@@ -220,7 +220,7 @@ export function setPastBar(offer) {
   const bar = document.getElementById('past-bar');
   bar.hidden = !offer;
   if (offer) {
-    document.getElementById('past-text').textContent = `${offer.name} n'a pas ${offer.n > 1 ? `les ${offer.n} messages` : 'le message'} d'avant son arrivée.`;
+    document.getElementById('past-text').textContent = `${offer.name} n'a pas ${offer.n > 1 ? `${offer.n} messages plus anciens` : 'un message plus ancien'}.`;
     document.getElementById('btn-past-yes').disabled = !!offer.busy;
   }
   _fitMessages();
