@@ -219,6 +219,7 @@ function _sendSync(g, to) {
     if (m.from === to || m.to.includes(to)) have[m.id] = { f: m.from, h: [...new Set([_me.id, m.from, ...m.have])] };
   }
   return Peer.send(to, { t: 'sync', gid: g.gid, name: g.pending ? null : g.name, members, have,
+                         ids: Store.messages(g.gid).map(m => m.id),
                          rv: g.roster?.v || 0, code: g.pending ? g.code : undefined });
 }
 
@@ -235,7 +236,6 @@ function _announce(g) { // regroupé : une seule annonce par rafale
 function _addMember(g, id, pub, name) {
   if (Object.keys(g.members).length + 1 >= CONFIG.MAX_MEMBERS) return false;
   g.members[id] = { pub, name: _clean(name) };
-  _forgetShared(g, id);
   _cb.onMembers(g, `${_clean(name) || 'Un membre'} a rejoint le groupe.`);
   return true;
 }
@@ -285,10 +285,11 @@ async function _onSync(id, f) {
     const fresh = info.h.filter(x => m.to.includes(x) && x !== _me.id && !m.have.includes(x));
     if (fresh.length) { m.have.push(...new Set(fresh)); changed = true; _cb.onDelivery(m); }
   }
-  // Ce que `id` devrait avoir et n'annonce pas (retiré puis réinvité, par exemple)
+  // Ce que `id` n'a pas, d'après sa propre liste (absente avant la v1.6.2 : on ne sait pas)
+  const held = Array.isArray(f.ids) ? new Set(f.ids) : null;
   let offer = false;
-  for (const m of Store.messages(g.gid)) {
-    const lacks = !m.via && (m.from === id || m.to.includes(id)) && !f.have?.[m.id];
+  for (const m of held ? Store.messages(g.gid) : []) {
+    const lacks = !held.has(m.id);
     if (lacks === !!m.lacks?.includes(id)) continue;
     m.lacks = (m.lacks || []).filter(x => x !== id);
     if (lacks) m.lacks.push(id);
@@ -364,19 +365,14 @@ async function _onGroupMsg(id, f) {
 // rien chiffré pour le nouveau : celui-ci doit croire le transmetteur sur
 // parole. Le message garde donc la trace `via`, affichée à l'écran.
 
-// Un membre qui (re)vient n'a plus ce qu'on lui avait transmis
-function _forgetShared(g, id) {
-  for (const m of Store.messages(g.gid)) if (m.shared) m.shared = m.shared.filter(x => x !== id);
-}
+// Une enveloppe chiffrée par l'auteur pour `id` existe ici : elle partira toute seule
+const _arrivesAlone = (g, m, id) => m.to.includes(id) && m.from !== id
+  && (m.from === _me.id ? !m.via : !!m.env?.[id] && !!g.members[m.from]);
 
-/** Messages reçus de première main que `id` n'a pas et ne recevra pas tout seul. */
+/** Messages que `id` n'a pas et ne recevra pas tout seul. */
 export function missingFor(gid, id) {
-  return Store.messages(gid).filter(m => {
-    if (m.via || m.shared?.includes(id)) return false;
-    if (m.from !== id && !m.to.includes(id)) return true;            // écrit avant son arrivée
-    if (!m.lacks?.includes(id)) return false;
-    return m.from === id || (m.from !== _me.id && !m.env?.[id]);     // sinon l'enveloppe part toute seule
-  });
+  const g = Store.group(gid);
+  return Store.messages(gid).filter(m => m.lacks?.includes(id) && !_arrivesAlone(g, m, id));
 }
 
 /** Envoie ces messages à `id`. Renvoie le nombre réellement reçu. */
@@ -385,10 +381,10 @@ export async function sharePast(gid, id) {
   for (const m of list) {
     await Peer.send(id, { t: 'past', gid, id: m.id, from: m.from, text: m.text, img: m.isImage, ts: m.ts, ttl: m.ttl });
   }
-  for (let i = 0; i < 60 && list.some(m => !m.shared?.includes(id)) && Peer.isLinked(id); i++) {
+  for (let i = 0; i < 60 && list.some(m => m.lacks.includes(id)) && Peer.isLinked(id); i++) {
     await new Promise(ok => setTimeout(ok, 250));
   }
-  return list.filter(m => m.shared?.includes(id)).length;
+  return list.filter(m => !m.lacks.includes(id)).length;
 }
 
 async function _onPast(id, f) {
@@ -400,14 +396,15 @@ async function _onPast(id, f) {
                 expires: _expiry(f), to: [], have: [], via: id };
     Store.addMessage(m);
     _cb.onMessage(m);
+    _announce(g); // les autres n'ont plus à le proposer
   }
   await Peer.send(id, { t: 'past-ok', gid: g.gid, id: f.id });
 }
 
 function _onPastOk(id, f) {
   const m = Store.message(f.id);
-  if (!m || m.conv !== f.gid || !Store.group(f.gid)?.members[id] || m.shared?.includes(id)) return;
-  (m.shared ||= []).push(id);
+  if (!m || m.conv !== f.gid || !Store.group(f.gid)?.members[id] || !m.lacks?.includes(id)) return;
+  m.lacks = m.lacks.filter(x => x !== id);
   Store.save();
 }
 
@@ -484,7 +481,6 @@ async function _onRoster(id, f) {
     try { ok = (await Crypto.pubToId(m.pub)) === mid; } catch {}
     if (ok) next[mid] = { pub: m.pub, name: g.members[mid]?.name || _clean(m.name) };
   }
-  for (const mid of Object.keys(next)) if (!g.members[mid]) _forgetShared(g, mid);
   const before = g.members, wasPending = g.pending, hadAdmin = g.admin;
   const env = {};
   for (const [mid, e] of _entries(f.env)) if (PEER_ID.test(mid) && typeof e === 'string') env[mid] = e;

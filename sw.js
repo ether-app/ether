@@ -2,7 +2,7 @@
 // Utilise self.registration.scope pour fonctionner en sous-répertoire
 // (GitHub Pages : /ether/) comme en racine (localhost)
 
-const VERSION = 'ether-v1.10';
+const VERSION = 'ether-v1.11';
 
 self.addEventListener('install', e => {
   const scope = self.registration.scope;

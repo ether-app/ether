@@ -2,6 +2,8 @@
 //  ÉTHER — UI
 // ═══════════════════════════════════════════════════════════════════
 
+import CONFIG from './config.js';
+
 // ── Screens ───────────────────────────────────────────────────────────
 
 export function showScreen(id) {
@@ -20,6 +22,7 @@ function _qr(container, text, size) {
 
 export function initIdentity(id, link) {
   document.getElementById('my-id').textContent = id;
+  document.getElementById('app-version').textContent = `ÉTHER version ${CONFIG.VERSION}`;
   // Le QR contient le lien d'invitation : l'appareil photo de l'iPhone l'ouvre directement
   _qr('qr-container', link, 160);
 }
