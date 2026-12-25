@@ -9,16 +9,19 @@ export function showScreen(id) {
   document.getElementById(id).classList.add('active');
 }
 
-// ── Screen 1 — Identité ──────────────────────────────────────────────
+// ── Accueil et profil ─────────────────────────────────────────────────
+
+function _qr(container, text, size) {
+  const el = document.getElementById(container);
+  el.innerHTML = '';
+  new QRCode(el, { text, width: size, height: size, colorDark: '#000', colorLight: '#fff',
+                   correctLevel: QRCode.CorrectLevel.M });
+}
 
 export function initIdentity(id, link) {
   document.getElementById('my-id').textContent = id;
   // Le QR contient le lien d'invitation : l'appareil photo de l'iPhone l'ouvre directement
-  new QRCode(document.getElementById('qr-container'), {
-    text: link || id, width: 160, height: 160,
-    colorDark: '#000', colorLight: '#fff',
-    correctLevel: QRCode.CorrectLevel.M,
-  });
+  _qr('qr-container', link, 160);
 }
 
 export function setPeerStatus(text, ready = false) {
@@ -27,51 +30,59 @@ export function setPeerStatus(text, ready = false) {
   el.className   = 'peer-status' + (ready ? ' ready' : '');
 }
 
-// ── Screen 2 — Connexion (onglets Direct | Groupe) ────────────────────
-
 export function setConnectStatus(type, text) {
   const el = document.getElementById('connect-status');
   el.textContent = text;
   el.className   = 'status-msg' + (type ? ' ' + type : '');
 }
-export function setConnectBtnDisabled(v) { document.getElementById('btn-do-connect').disabled = v; }
 
-// ── Screen 3 — Chat 1-1 ───────────────────────────────────────────────
+function _el(tag, cls, text) {
+  const e = document.createElement(tag);
+  e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
 
-export function openChat(peerId) {
-  document.getElementById('btn-burn').hidden = false;
-  const label = peerId.length > 22 ? peerId.slice(0, 22) + '…' : peerId;
-  document.getElementById('contact-label').textContent = label;
-  document.getElementById('member-count').textContent  = '';
+/** list : [{ conv, name, sub, unread }] */
+export function renderConversations(list, onOpen) {
+  const box = document.getElementById('conv-list');
+  box.innerHTML = '';
+  if (!list.length) box.appendChild(_el('p', 'empty', 'Aucune conversation. Crée un groupe et partage son lien, ou colle celui qu\'on t\'a envoyé.'));
+  for (const c of list) {
+    const row  = _el('button', 'conv');
+    const main = _el('div', 'conv-main');
+    main.append(_el('div', 'conv-name', c.name), _el('div', 'conv-sub', c.sub));
+    row.appendChild(main);
+    if (c.unread) row.appendChild(_el('span', 'badge', String(c.unread)));
+    row.addEventListener('click', () => onOpen(c.conv));
+    box.appendChild(row);
+  }
+}
+
+export function showGroupInvite(name, link) {
+  document.getElementById('invite-name').textContent = name;
+  _qr('group-qr', link, 200);
+  showScreen('screen-group-invite');
+}
+
+// ── Conversation ──────────────────────────────────────────────────────
+
+export function openChat({ name, isGroup }) {
+  setChatName(name);
+  document.getElementById('btn-burn').hidden   = isGroup; // lecture unique : messages directs uniquement
+  document.getElementById('btn-invite').hidden = !isGroup;
+  document.getElementById('btn-leave').textContent = isGroup ? 'Quitter' : 'Supprimer';
+  document.getElementById('messages').innerHTML = '';
   showScreen('screen-chat');
-  document.getElementById('msg-input').focus();
 }
+export function setChatName(name) { document.getElementById('contact-label').textContent = name; }
 
-// ── Screen 4 — Groupe : créer ─────────────────────────────────────────
-
-export function showGroupCreate(token) {
-  document.getElementById('group-token-display').textContent = token;
-  new QRCode(document.getElementById('group-qr'), {
-    text: token, width: 140, height: 140,
-    colorDark: '#000', colorLight: '#fff',
-    correctLevel: QRCode.CorrectLevel.M,
-  });
-  showScreen('screen-group-create');
-}
-
-export function setGroupMemberCount(n) {
-  const el = document.getElementById('member-count');
-  if (el) el.textContent = n > 0 ? `${n} membre${n > 1 ? 's' : ''}` : '';
-}
-
-// ── Screen Chat — groupe ──────────────────────────────────────────────
-
-export function openGroupChat(token, isHub) {
-  document.getElementById('btn-burn').hidden = true; // lecture unique : messages directs uniquement
-  document.getElementById('contact-label').textContent = `Groupe ${token}`;
-  setGroupMemberCount(isHub ? 1 : null);
-  showScreen('screen-chat');
-  document.getElementById('msg-input').focus();
+/** people : [{ name, on }] */
+export function setPresence(people) {
+  const box = document.getElementById('presence');
+  box.innerHTML = '';
+  if (!people.length) box.textContent = 'En attente des invités';
+  people.forEach(p => box.appendChild(_el('span', 'who' + (p.on ? ' on' : ''), p.name)));
 }
 
 // ── Messages ──────────────────────────────────────────────────────────
@@ -92,10 +103,6 @@ export function sysMsg(text) {
   el.className = 'sys-msg'; el.textContent = text;
   box.appendChild(el);
   box.scrollTop = box.scrollHeight;
-}
-
-export function showScreenshotToast() {
-  _toast('⚠ Capture détectée par ton contact', 'screenshot-toast', 4000);
 }
 
 function _toast(text, cls, delay) {
@@ -161,11 +168,11 @@ export async function requestNotifPermission() {
   } catch { /* Safari web ignore */ }
 }
 
-export function notifyMessage(text, isImage) {
+export function notifyMessage(who, text, isImage) {
   try {
     if (typeof Notification === 'undefined') return;
     if (document.hidden && Notification.permission === 'granted') {
-      new Notification('ÉTHER', {
+      new Notification('ÉTHER · ' + who, {
         body: isImage ? '📷 Photo reçue' : text.slice(0, 80),
         silent: false,
       });
@@ -191,10 +198,10 @@ export function toggleSafetyDetail() { document.getElementById('safety-bar').cla
 function _fitMessages() {
   const bar = document.getElementById('safety-bar');
   const box = document.getElementById('messages');
-  box.style.top = bar.hidden ? '' : (52 + bar.offsetHeight) + 'px';
+  box.style.top = bar.hidden ? '' : (60 + bar.offsetHeight) + 'px';
 }
 
-export function alertToast(text) { _toast(text, 'screenshot-toast', 6000); }
+export function alertToast(text) { _toast(text, 'toast', 6000); }
 
 // ── Lecture unique ────────────────────────────────────────────────────
 
@@ -218,6 +225,12 @@ export function burnMessage(id) {
   sysMsg('🔥 Message lu et détruit.');
 }
 
+/** Met à jour l'état de remise d'un message envoyé. */
+export function setDelivery(id, text) {
+  const el = document.querySelector(`#messages [data-id="${CSS.escape(id)}"]`);
+  if (el) el._delivery = text;
+}
+
 function _setupBurn(el, msg) {
   el.classList.add('burn');
   const ttlEl = el.querySelector('.msg-ttl');
@@ -235,7 +248,7 @@ function _setupBurn(el, msg) {
       if (left <= 0) {
         el.classList.add('gone');
         setTimeout(() => el.remove(), 900);
-        _onBurn(msg.id);
+        _onBurn(msg);
         return;
       }
       el._label = '🔥 ' + Math.ceil(left / 1000) + 's';
@@ -255,17 +268,15 @@ function _appendMsg(msg, scroll) {
   const el   = document.createElement('div');
   el.className    = 'msg ' + (msg.mine ? 'mine' : 'theirs');
   el.dataset.id   = msg.id;
+  el.dataset.ts   = msg.ts;
+  el._delivery    = msg.delivery || '';
+  if (msg.who) el.appendChild(_el('div', 'msg-from', msg.who));
 
   if (msg.isImage && !_SAFE_IMG.test(msg.text || '')) {
     const txt = document.createElement('div');
     txt.className = 'msg-text'; txt.textContent = '[image refusée]';
     el.appendChild(txt);
   } else if (msg.isImage) {
-    if (msg.from) {
-      const who = document.createElement('div');
-      who.className = 'msg-from'; who.textContent = msg.from;
-      el.appendChild(who);
-    }
     const img     = document.createElement('img');
     img.src       = msg.text;
     img.className = 'msg-img';
@@ -274,16 +285,18 @@ function _appendMsg(msg, scroll) {
   } else {
     const txt     = document.createElement('div');
     txt.className = 'msg-text';
-    txt.textContent = msg.from ? `[${msg.from}] ${msg.text}` : msg.text;
+    txt.textContent = msg.text;
     el.appendChild(txt);
   }
 
   const ttlEl     = document.createElement('div');
   ttlEl.className = 'msg-ttl';
   el.appendChild(ttlEl);
-  box.appendChild(el);
+  // Un message porté par un autre membre peut arriver en retard : le ranger à sa date
+  const later = [...box.querySelectorAll('.msg')].find(o => Number(o.dataset.ts) > msg.ts);
+  box.insertBefore(el, later || null);
 
-  if (scroll) box.scrollTop = box.scrollHeight;
+  if (scroll && !later) box.scrollTop = box.scrollHeight;
   if (msg.burn) _setupBurn(el, msg);
   _tickTTL(el, msg);
 }
@@ -291,10 +304,11 @@ function _appendMsg(msg, scroll) {
 function _tickTTL(el, msg) {
   const ttlEl = el.querySelector('.msg-ttl');
   const tick  = () => {
+    if (!el.isConnected) return; // conversation fermée
     const left = msg.expires - Date.now();
     if (left <= 0)         { el.classList.add('gone'); setTimeout(() => el.remove(), 900); return; }
     if (left < 3_600_000 && !el._label)  el.classList.add('soon');
-    ttlEl.textContent = el._label || _fmt(left);
+    ttlEl.textContent = el._label || (el._delivery ? el._delivery + ' · ' : '') + _fmt(left);
     setTimeout(tick, 1000);
   };
   tick();

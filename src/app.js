@@ -1,364 +1,343 @@
 // ═══════════════════════════════════════════════════════════════════
-//  ÉTHER — App v1.1
+//  ÉTHER — Orchestrateur
 // ═══════════════════════════════════════════════════════════════════
 
-import CONFIG       from './config.js';
-import * as Crypto  from './crypto.js';
-import * as Storage from './storage.js';
-import * as Peer    from './peer.js';
-import * as UI      from './ui.js';
-import * as Groups  from './groups.js';
+import CONFIG      from './config.js';
+import * as Crypto from './crypto.js';
+import * as Store  from './store.js';
+import * as Peer   from './peer.js';
+import * as Sync   from './sync.js';
+import * as UI     from './ui.js';
+
+const $ = id => document.getElementById(id);
 
 let _identity = null;
-let _mode     = 'direct'; // 'direct' | 'group'
-let _currentPeer = null, _currentCode = null;
-const _verified  = new Map(); // peerId → code confirmé (mémoire de session uniquement)
+let _open     = null;  // conversation affichée
+let _burn     = false; // lecture unique pour les prochains envois
+let _code     = null;  // code de sécurité affiché
 
-// Lien d'invitation : app.html#c=<id>. Le fragment (#) n'est jamais envoyé au serveur.
-function _inviteLink(id) { return location.origin + location.pathname + '#c=' + id; }
-function _idFrom(text) {
+// ── Liens d'invitation ────────────────────────────────────────────────
+// Le fragment (#) n'est jamais envoyé au serveur web.
+//   #c=<contact>            → ajouter un contact
+//   #g=<secret>.<invitant>  → rejoindre un groupe
+
+const _base       = () => location.origin + location.pathname;
+const _inviteLink = () => _base() + '#c=' + _identity.id;
+const _groupLink  = gid => _base() + '#g=' + gid.slice(2) + '.' + _identity.id;
+
+function _parseInvite(text) {
   const t = (text || '').trim();
-  const m = t.match(/#c=(e-[0-9a-f]{20})$/);
-  if (m) return m[1];
-  return t; // ID collé tel quel
+  const g = t.match(/#g=([0-9a-f]{32})\.(e-[0-9a-f]{20})$/);
+  if (g) return { gid: 'g-' + g[1], id: g[2] };
+  const c = t.match(/(?:#c=|^)(e-[0-9a-f]{20})$/);
+  return c ? { id: c[1] } : null;
 }
-let _pendingInvite = (() => {
-  const m = location.hash.match(/^#c=(e-[0-9a-f]{20})$/);
-  if (location.hash) history.replaceState(null, '', location.pathname);
-  return m ? m[1] : null;
-})();
 
-// ── Boot ──────────────────────────────────────────────────────────────
+let _pendingInvite = null;
+function _readHash() {
+  if (!location.hash) return;
+  _pendingInvite = _parseInvite(location.hash);
+  history.replaceState(null, '', location.pathname);
+}
+
+// ── Démarrage ─────────────────────────────────────────────────────────
 
 const NOTRACE_KEY = 'ether_notrace';
 function _noTrace() { try { return localStorage.getItem(NOTRACE_KEY) === '1'; } catch { return false; } }
 
-let _burn = false; // mode lecture unique pour les prochains envois
-
 async function main() {
+  _readHash();
   const noTrace = _noTrace();
-  Storage.setEphemeral(noTrace);
-  Storage.purge();
+  Store.init(noTrace);
   _identity = await Crypto.loadOrGenerate({ ephemeral: noTrace });
-  document.getElementById('chk-notrace').checked = noTrace;
-  UI.setBurnHandler(id => Peer.sendBurned(id));
+  $('chk-notrace').checked = noTrace;
+  $('btn-go-group').hidden = noTrace;
+  UI.initIdentity(_identity.id, _inviteLink());
 
-  UI.initIdentity(_identity.id, _inviteLink(_identity.id));
-  UI.setPeerStatus('Initialisation...');
+  Sync.init(_identity, {
+    onMessage:  _onMessage,
+    onDelivery: m => UI.setDelivery(m.id, _delivery(m)),
+    onPresence: _refresh,
+    onMembers:  (g, text) => { _refresh(); if (text && _open === g.gid) UI.sysMsg(text); },
+    onBurned:   m => { if (_open === m.conv) UI.burnMessage(m.id); },
+  });
+
+  UI.setBurnHandler(m => Sync.burned(m));
+  _wireHome(); _wireProfile(); _wireConnect(); _wireGroup(); _wireChat(); _wireVeil();
 
   Peer.init(_identity, {
-    onReady:      ()           => {
-      UI.setPeerStatus('En ligne · prêt', true);
-      if (_pendingInvite && _pendingInvite !== _identity.id) {
-        const target = _pendingInvite; _pendingInvite = null;
-        document.getElementById('tab-direct').click();
-        UI.showScreen('screen-connect');
-        document.getElementById('peer-id-input').value = target;
-        _doConnect();
-      }
-    },
-    onIncoming:   peerId       => { _mode = 'direct'; UI.hideSafetyCode(); UI.openChat(peerId); UI.renderAll(Storage.load()); },
-    onMessage:    ({ text, ttl, isImage, burn, id }) => {
-      if (burn) {
-        // Lecture unique : jamais enregistré, détruit après lecture
-        UI.renderMessage({ id: id || crypto.randomUUID(), text, mine: false, isImage, burn: true,
-                           expires: Date.now() + (ttl || CONFIG.TTL.text) });
-        UI.notifyMessage('🔥 Message à lecture unique', false);
-        return;
-      }
-      const msg = Storage.push(text, false, ttl || CONFIG.TTL.text, isImage);
-      UI.renderMessage(msg);
-      UI.notifyMessage(text, isImage);
-    },
-    onBurned:     id           => UI.burnMessage(id),
-    onScreenshot: ()           => UI.showScreenshotToast(),
-    onSecured:    ({ peerId, code }) => {
-      UI.sysMsg('Connecté ✓ — tu peux écrire.');
-      UI.showSafetyCode(code, _verified.get(peerId) === code);
-      _currentPeer = peerId; _currentCode = code;
-    },
-    onAlert:      text         => { UI.hideSafetyCode(); UI.sysMsg('⚠ ' + text); UI.alertToast(text); },
-    onDisconnect: ()           => UI.sysMsg('Contact déconnecté. Reconnexion...'),
-    onReconnect:  ()           => UI.sysMsg('Reconnecté ✓'),
-  });
+    myName:   Store.name,
+    onStatus: s => UI.setPeerStatus({
+      online:    'En ligne',
+      offline:   'Hors ligne · reconnexion...',
+      duplicate: 'Identité déjà utilisée (autre onglet ?) · nouvel essai...',
+    }[s], s === 'online'),
+    onLink:   Sync.onLink,
+    onLost:   _refresh,
+    onFrame:  Sync.onFrame,
+    onAlert:  text => { UI.alertToast(text); if (_open) UI.sysMsg('⚠ ' + text); },
+  }, Sync.targets);
 
-  // Ne pas attendre la réponse à la demande de notifications : tant qu'elle
-  // reste sans réponse, aucun bouton ne serait branché.
+  setInterval(() => { Store.purge(); if (!_open) _refresh(); }, 30_000);
+  window.addEventListener('hashchange', () => { _readHash(); _start(); });
+
+  // Pas d'attente : tant que la demande reste sans réponse, rien ne serait affiché
   UI.requestNotifPermission();
-  _wireIdentityScreen();
-  _wireConnectScreen();
-  _wireChatScreen();
-  _wireGroupScreens();
-  _wireQRScanner();
-  _wireScreenshots();
+  _start();
 }
 
-// ── Screen 1 — Identité ───────────────────────────────────────────────
+/** Prénom d'abord, puis invitation en attente, sinon accueil. */
+function _start() {
+  if (!Store.name() && !Store.isEphemeral()) { UI.showScreen('screen-name'); $('name-input').focus(); return; }
+  const inv = _pendingInvite;
+  _pendingInvite = null;
+  if (inv) { const err = _accept(inv); if (!err) return; UI.alertToast(err); }
+  _home();
+}
 
-function _wireIdentityScreen() {
-  document.getElementById('btn-copy').addEventListener('click', async () => {
-    const url = _inviteLink(_identity.id);
-    const btn = document.getElementById('btn-copy');
-    if (navigator.share) {
-      try { await navigator.share({ title: 'ÉTHER', text: 'Parlons sur ÉTHER (chiffré, éphémère) :', url }); return; }
-      catch (e) { if (e?.name === 'AbortError') return; }
-    }
-    try {
-      await navigator.clipboard.writeText(url);
-      btn.textContent = 'Lien copié ✓';
-    } catch { btn.textContent = 'Copie impossible'; }
-    setTimeout(() => btn.textContent = 'Partager mon lien', 2000);
-  });
+/** Applique une invitation. Renvoie un message d'erreur, ou null. */
+function _accept(inv) {
+  if (!inv) return 'Lien ou identifiant non reconnu.';
+  if (inv.id === _identity.id) return 'C\'est ton propre lien.';
+  if (inv.gid) {
+    if (Store.isEphemeral()) return 'Désactive le mode sans trace pour rejoindre un groupe.';
+    Sync.joinGroup(inv.gid, inv.id);
+    _openConv(inv.gid);
+  } else {
+    Sync.addContact(inv.id);
+    _openConv(inv.id);
+  }
+  Peer.connect(inv.id).catch(() => {}); // absent : la liaison est retentée automatiquement
+  return null;
+}
+
+// ── Affichage ─────────────────────────────────────────────────────────
+
+const _short = id => id.slice(0, 8);
+const _nameOf = id => Store.contact(id)?.name
+  || Store.groups().map(g => g.members[id]?.name).find(Boolean) || _short(id);
+const _people = conv => (Store.group(conv) ? Object.keys(Store.group(conv).members) : [conv]);
+const _title  = conv => Store.group(conv)?.name || _nameOf(conv);
+
+function _delivery(m) {
+  if (m.from !== _identity.id || m.burn) return '';
+  if (!m.to) return m.have.length ? '✓ reçu' : 'en attente';
+  const n = m.to.filter(id => m.have.includes(id)).length;
+  return n ? `✓ reçu ${n}/${m.to.length}` : 'en attente';
+}
+
+function _view(m) {
+  const mine = m.from === _identity.id;
+  return { ...m, mine, delivery: _delivery(m), who: !mine && m.to ? _nameOf(m.from) : '' };
+}
+
+function _home() {
+  _open = null;
+  UI.showScreen('screen-home');
+  _refresh();
+}
+
+function _refresh() {
+  if (_open) {
+    UI.setChatName(_title(_open));
+    UI.setPresence(_people(_open).map(id => ({ name: _nameOf(id), on: Peer.isLinked(id) })));
+    _refreshSafety();
+    return;
+  }
+  const row = conv => {
+    const people = _people(conv);
+    const on = people.filter(Peer.isLinked).length;
+    return { conv, name: _title(conv), unread: Store.unread(conv),
+             sub: Store.group(conv) ? `Groupe de ${people.length + 1} · ${on} en ligne`
+                : Store.contact(conv).gone ? 'A supprimé la conversation' : on ? 'En ligne' : 'Absent' };
+  };
+  UI.renderConversations([...Store.groups().map(g => row(g.gid)), ...Store.contacts().map(c => row(c.id))], _openConv);
+}
+
+function _openConv(conv) {
+  _open = conv;
+  _burn = false; UI.setBurnMode(false);
+  Store.setUnread(conv, 0);
+  UI.openChat({ name: _title(conv), isGroup: !!Store.group(conv) });
+  UI.renderAll(Store.messages(conv).map(_view));
+  _refresh();
+}
+
+function _onMessage(m) {
+  if (_open === m.conv) UI.renderMessage(_view(m));
+  if (_open !== m.conv || document.hidden) Store.setUnread(m.conv, Store.unread(m.conv) + 1);
+  if (!_open) _refresh();
+  UI.notifyMessage(_title(m.conv), m.burn ? '🔥 Message à lecture unique' : m.text, m.isImage && !m.burn);
+}
+
+async function _refreshSafety() {
+  const id  = _open;
+  const pub = !Store.group(id) && Peer.pubOf(id);
+  if (!pub) { _code = null; UI.hideSafetyCode(); return; }
+  const code = await Crypto.safetyCode(_identity.pubKeyB64, pub);
+  if (_open !== id || _code === code) return;
+  _code = code;
+  UI.showSafetyCode(code, !!Store.contact(id)?.verified);
+}
+
+// ── Accueil et profil ─────────────────────────────────────────────────
+
+async function _share(btn, text, url) {
+  const label = btn.textContent;
+  if (navigator.share) {
+    try { await navigator.share({ title: 'ÉTHER', text, url }); return; }
+    catch (e) { if (e?.name === 'AbortError') return; }
+  }
+  try { await navigator.clipboard.writeText(url); btn.textContent = 'Lien copié ✓'; }
+  catch { btn.textContent = 'Copie impossible'; }
+  setTimeout(() => { btn.textContent = label; }, 2000);
+}
+
+function _wireHome() {
+  document.querySelectorAll('[data-home]').forEach(b => b.addEventListener('click', _home));
+  $('btn-go-group').addEventListener('click',   () => { UI.showScreen('screen-group-new'); $('group-name-input').focus(); });
+  $('btn-go-connect').addEventListener('click', () => { UI.setConnectStatus('', ''); UI.showScreen('screen-connect'); });
+  $('btn-go-profile').addEventListener('click', () => UI.showScreen('screen-profile'));
+
+  const saveName = () => {
+    const n = $('name-input').value.replace(/\s+/g, ' ').trim();
+    if (!n) return;
+    Store.setName(n);
+    Sync.announceName();
+    _start();
+  };
+  $('btn-name-ok').addEventListener('click', saveName);
+  $('name-input').addEventListener('keydown', e => { if (e.key === 'Enter') saveName(); });
+}
+
+function _wireProfile() {
+  $('btn-copy').addEventListener('click', () => _share($('btn-copy'), 'Parlons sur ÉTHER (chiffré, éphémère) :', _inviteLink()));
+  $('btn-rename').addEventListener('click', () => { $('name-input').value = Store.name(); UI.showScreen('screen-name'); });
 
   // Mode sans trace : effacement immédiat puis redémarrage avec une identité éphémère
-  document.getElementById('chk-notrace').addEventListener('change', e => {
+  $('chk-notrace').addEventListener('change', e => {
+    if (e.target.checked && (Store.groups().length || Store.contacts().length)
+        && !confirm('Effacer toutes tes conversations et ton identité sur cet appareil ?')) { e.target.checked = false; return; }
     try {
       if (e.target.checked) {
         // Uniquement les données d'ÉTHER : l'origine peut être partagée avec d'autres pages
         Object.keys(localStorage).filter(k => k.startsWith('ether_')).forEach(k => localStorage.removeItem(k));
         localStorage.setItem(NOTRACE_KEY, '1');
-      } else {
-        localStorage.removeItem(NOTRACE_KEY);
-      }
+      } else localStorage.removeItem(NOTRACE_KEY);
     } catch {}
     location.reload();
   });
-
-  document.getElementById('btn-go-connect').addEventListener('click', () => {
-    document.getElementById('tab-direct').click();
-    UI.showScreen('screen-connect');
-  });
 }
 
-// ── Screen 2 — Connexion ──────────────────────────────────────────────
+// ── Ajouter, rejoindre, créer ─────────────────────────────────────────
 
-function _wireConnectScreen() {
-  document.getElementById('btn-back').addEventListener('click', () => UI.showScreen('screen-identity'));
-
-  // Onglets Direct | Groupe
-  document.getElementById('tab-direct').addEventListener('click', () => _switchTab('direct'));
-  document.getElementById('tab-group').addEventListener('click',  () => _switchTab('group'));
-
-  // Direct — connecter
-  document.getElementById('btn-do-connect').addEventListener('click', _doConnect);
-  document.getElementById('peer-id-input').addEventListener('keydown', e => {
-    if (e.key === 'Enter') _doConnect();
-  });
-
-  // Groupe — créer
-  document.getElementById('btn-create-group').addEventListener('click', async () => {
-    document.getElementById('btn-create-group').disabled = true;
-    UI.setConnectStatus('', 'Création du groupe...');
-    try {
-      const token = await Groups.create(_identity.id, {
-        onMessage: ({ text, from, ttl, isImage }) => {
-          const msg = Storage.push(text, false, ttl, isImage);
-          UI.renderMessage({ ...msg, from });
-          UI.notifyMessage(text, isImage);
-        },
-        onMember: n => UI.setGroupMemberCount(n),
-      });
-      UI.showGroupCreate(token);
-    } catch (err) {
-      UI.setConnectStatus('err', 'Erreur création : ' + err.message);
-      document.getElementById('btn-create-group').disabled = false;
-    }
-  });
-
-  // Groupe — rejoindre
-  document.getElementById('btn-join-group').addEventListener('click', _doJoinGroup);
-  document.getElementById('group-token-input').addEventListener('keydown', e => {
-    if (e.key === 'Enter') _doJoinGroup();
-  });
+function _wireConnect() {
+  const go = () => {
+    const err = _accept(_parseInvite($('peer-id-input').value));
+    if (err) UI.setConnectStatus('err', err); else $('peer-id-input').value = '';
+  };
+  $('btn-do-connect').addEventListener('click', go);
+  $('peer-id-input').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  $('btn-scan-qr').addEventListener('click', () => UI.openQRScanner(r => { $('peer-id-input').value = r; go(); }));
+  $('btn-close-scanner').addEventListener('click', UI.closeQRScanner);
 }
 
-function _switchTab(tab) {
-  _mode = tab;
-  document.getElementById('tab-direct').classList.toggle('active', tab === 'direct');
-  document.getElementById('tab-group').classList.toggle('active',  tab === 'group');
-  document.getElementById('panel-direct').classList.toggle('active', tab === 'direct');
-  document.getElementById('panel-group').classList.toggle('active',  tab === 'group');
-  UI.setConnectStatus('', '');
+function _wireGroup() {
+  let inviting = null;
+  const invite = gid => { inviting = gid; UI.showGroupInvite(_title(gid), _groupLink(gid)); };
+  const create = () => {
+    const g = Sync.createGroup($('group-name-input').value);
+    $('group-name-input').value = '';
+    invite(g.gid);
+  };
+  $('btn-create-group').addEventListener('click', create);
+  $('group-name-input').addEventListener('keydown', e => { if (e.key === 'Enter') create(); });
+  $('btn-invite').addEventListener('click', () => invite(_open));
+  $('btn-group-share').addEventListener('click', () => _share($('btn-group-share'), 'Rejoins notre groupe sur ÉTHER :', _groupLink(inviting)));
+  $('btn-group-open-chat').addEventListener('click', () => _openConv(inviting));
 }
 
-async function _doConnect() {
-  const targetId = _idFrom(document.getElementById('peer-id-input').value);
-  if (!targetId || targetId === _identity.id) {
-    UI.setConnectStatus('err', targetId === _identity.id ? 'C\'est ton propre ID.' : 'Colle un ID valide.');
-    return;
-  }
-  UI.setConnectBtnDisabled(true);
-  UI.setConnectStatus('', 'Connexion...');
-  try {
-    await Peer.connect(targetId);
-    UI.setConnectStatus('ok', 'Connecté ✓');
-    setTimeout(() => { _mode = 'direct'; UI.openChat(targetId); UI.renderAll(Storage.load()); }, 500);
-  } catch {
-    UI.setConnectStatus('err', 'Introuvable — vérifie l\'ID.');
-    UI.setConnectBtnDisabled(false);
-  }
-}
+// ── Conversation ──────────────────────────────────────────────────────
 
-async function _doJoinGroup() {
-  const token = document.getElementById('group-token-input').value.trim().toUpperCase();
-  if (token.length < 4) { UI.setConnectStatus('err', 'Token invalide.'); return; }
+function _wireChat() {
+  $('btn-chat-back').addEventListener('click', _home);
+  $('btn-send').addEventListener('click', _sendMsg);
+  $('msg-input').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); _sendMsg(); } });
+  $('btn-photo').addEventListener('click', () => $('photo-input').click());
+  $('photo-input').addEventListener('change', _sendPhoto);
 
-  document.getElementById('btn-join-group').disabled = true;
-  UI.setConnectStatus('', 'Connexion au groupe...');
-
-  try {
-    await Groups.join(token, Peer.getPeer(), {
-      onMessage: ({ text, from, ttl, isImage }) => {
-        const msg = Storage.push(text, false, ttl, isImage);
-        UI.renderMessage({ ...msg, from });
-        UI.notifyMessage(text, isImage);
-      },
-    });
-    UI.setConnectStatus('ok', 'Groupe rejoint ✓');
-    setTimeout(() => { _mode = 'group'; _burn = false; UI.setBurnMode(false); UI.hideSafetyCode(); UI.openGroupChat(token, false); }, 500);
-  } catch {
-    UI.setConnectStatus('err', 'Groupe introuvable ou expiré.');
-    document.getElementById('btn-join-group').disabled = false;
-  }
-}
-
-// ── Screen 3 — Chat ───────────────────────────────────────────────────
-
-function _wireChatScreen() {
-  document.getElementById('btn-send').addEventListener('click', _sendMsg);
-  document.getElementById('msg-input').addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); _sendMsg(); }
+  $('btn-leave').addEventListener('click', () => {
+    const isGroup = !!Store.group(_open);
+    if (!confirm(isGroup ? 'Quitter ce groupe et effacer ses messages sur cet appareil ?' : 'Supprimer ce contact et ses messages sur cet appareil ?')) return;
+    if (isGroup) Sync.leaveGroup(_open); else Sync.removeContact(_open);
+    _home();
   });
-
-  // Bouton photo
-  document.getElementById('btn-photo').addEventListener('click', () => {
-    document.getElementById('photo-input').click();
-  });
-  document.getElementById('photo-input').addEventListener('change', _sendPhoto);
 
   // Code de sécurité
-  document.getElementById('btn-safety-same').addEventListener('click', () => {
-    if (_currentPeer) _verified.set(_currentPeer, _currentCode);
-    UI.showSafetyCode(_currentCode, true);
+  $('btn-safety-same').addEventListener('click', () => {
+    Store.addContact(_open, { verified: true });
+    UI.showSafetyCode(_code, true);
   });
-  document.getElementById('btn-safety-diff').addEventListener('click', () => {
-    Peer.disconnect();
-    UI.hideSafetyCode();
-    UI.alertToast('Codes différents : connexion coupée. Reconnectez-vous en scannant le QR code en personne.');
-    UI.sysMsg('⚠ Connexion coupée — codes de sécurité différents.');
+  $('btn-safety-diff').addEventListener('click', () => {
+    const id = _open;
+    Sync.removeContact(id);
+    Peer.drop(id);
+    _home();
+    UI.alertToast('Codes différents : contact supprimé. Recommencez en scannant le QR code en personne.');
   });
-  document.getElementById('btn-safety-toggle').addEventListener('click', UI.toggleSafetyDetail);
+  $('btn-safety-toggle').addEventListener('click', UI.toggleSafetyDetail);
 
-  // Lecture unique
-  document.getElementById('btn-burn').addEventListener('click', () => {
+  $('btn-burn').addEventListener('click', () => {
     _burn = !_burn;
     UI.setBurnMode(_burn);
     UI.sysMsg(_burn ? '🔥 Lecture unique activée : tes messages seront détruits après lecture.' : 'Lecture unique désactivée.');
   });
 }
 
-async function _sendMsg() {
-  const input = document.getElementById('msg-input');
-  const text  = input.value.trim();
-  if (!text) return;
-
-  if (_mode === 'group') {
-    if (!Groups.isActive()) { UI.sysMsg('Plus dans un groupe.'); return; }
-    try {
-      await Groups.send(text, _identity.id.slice(0, 8));
-      const msg = Storage.push(text, true, CONFIG.TTL.group);
-      UI.renderMessage(msg);
-      input.value = '';
-    } catch (err) { UI.sysMsg('Erreur : ' + err.message); }
-    return;
-  }
-
-  if (!Peer.isConnected()) { UI.sysMsg('Connexion en cours, patiente 2 secondes...'); return; }
-  try {
-    await _sendDirect(text, CONFIG.TTL.text, false);
-    input.value = '';
-  } catch (err) { UI.sysMsg('Erreur : ' + err.message); }
+async function _send(conv, text, isImage) {
+  const m = Store.group(conv) ? await Sync.sendGroup(conv, text, isImage) : await Sync.sendDirect(conv, text, isImage, _burn);
+  if (_open === conv) UI.renderMessage(_view(m));
 }
 
-// Envoi direct, avec ou sans lecture unique
-async function _sendDirect(text, ttl, isImage) {
-  if (_burn) {
-    const id = crypto.randomUUID();
-    await Peer.send(text, ttl, isImage, { burn: true, id });
-    UI.renderMessage({ id, text, mine: true, isImage, burn: true, expires: Date.now() + ttl });
-    return;
-  }
-  await Peer.send(text, ttl, isImage);
-  UI.renderMessage(Storage.push(text, true, ttl, isImage));
+async function _sendMsg() {
+  const input = $('msg-input');
+  const text  = input.value.trim();
+  if (!text) return;
+  input.value = ''; // tout de suite : un double appui n'envoie pas deux fois
+  try { await _send(_open, text, false); }
+  catch (err) { input.value = text; UI.sysMsg('Non envoyé : ' + err.message + '.'); }
 }
 
 async function _sendPhoto() {
-  const file = document.getElementById('photo-input').files[0];
+  const conv = _open;
+  const file = $('photo-input').files[0];
+  $('photo-input').value = '';
   if (!file) return;
-  document.getElementById('photo-input').value = '';
-
-  UI.sysMsg('Compression et envoi...');
-  try {
-    const b64 = await Crypto.compressImage(file, CONFIG.PHOTO_MAX_PX, CONFIG.PHOTO_QUALITY);
-    if (_mode === 'group') {
-      await Groups.send(b64, _identity.id.slice(0, 8), true);
-    } else {
-      if (!Peer.isConnected()) { UI.sysMsg('Connexion en cours, patiente 2 secondes...'); return; }
-      await _sendDirect(b64, CONFIG.TTL.image, true);
-      return;
-    }
-    const msg = Storage.push(b64, true, CONFIG.TTL.image, true);
-    UI.renderMessage(msg);
-  } catch (err) { UI.sysMsg('Photo échouée : ' + err.message); }
+  try { await _send(conv, await Crypto.compressImage(file, CONFIG.PHOTO_MAX_PX, CONFIG.PHOTO_QUALITY), true); }
+  catch (err) { UI.sysMsg('Photo non envoyée : ' + (err?.message || 'image illisible') + '.'); }
 }
 
-// ── Screen 4 — Groupe créé ────────────────────────────────────────────
+// ── Voile en arrière-plan ─────────────────────────────────────────────
+// Cache les messages dans l'aperçu du sélecteur d'applications
 
-function _wireGroupScreens() {
-  document.getElementById('btn-group-copy-token').addEventListener('click', () => {
-    navigator.clipboard.writeText(Groups.getToken()).then(() => {
-      const btn = document.getElementById('btn-group-copy-token');
-      btn.textContent = 'Copié ✓';
-      setTimeout(() => btn.textContent = 'Copier le token', 2000);
-    });
+function _wireVeil() {
+  const veil  = on => { $('veil').hidden = !on; };
+  const touch = matchMedia('(pointer: coarse)').matches;
+  document.addEventListener('visibilitychange', () => {
+    veil(document.hidden);
+    if (!document.hidden && _open) Store.setUnread(_open, 0);
   });
-
-  document.getElementById('btn-group-open-chat').addEventListener('click', () => {
-    _mode = 'group'; _burn = false; UI.setBurnMode(false);
-    UI.openGroupChat(Groups.getToken(), true);
-  });
-}
-
-// ── QR Scanner ────────────────────────────────────────────────────────
-
-function _wireQRScanner() {
-  document.getElementById('btn-scan-qr').addEventListener('click', () => {
-    UI.openQRScanner(result => {
-      document.getElementById('peer-id-input').value = _idFrom(result);
-      _doConnect();
-    });
-  });
-
-  document.getElementById('btn-close-scanner').addEventListener('click', UI.closeQRScanner);
-}
-
-// ── Détection screenshot ──────────────────────────────────────────────
-
-function _wireScreenshots() {
-  document.addEventListener('keydown', e => {
-    const snap =
-      (e.metaKey && e.shiftKey && ['3','4','5'].includes(e.key)) ||
-      e.key === 'PrintScreen';
-    if (snap) Peer.sendScreenshot();
-  });
+  $('veil').addEventListener('click', () => veil(false)); // iOS oublie parfois l'évènement « focus »
+  if (touch) { window.addEventListener('blur', () => veil(true)); window.addEventListener('focus', () => veil(false)); }
 }
 
 main().catch(err => {
   console.error('[ÉTHER] init failed:', err);
-  document.body.innerHTML = `<div style="color:#ef4444;padding:40px;font-family:monospace;font-size:14px">
-    Erreur de démarrage.<br><br>${err.message}<br><br>
-    <button onclick="location.reload()" style="padding:10px 20px;background:#7c6af7;border:none;color:#fff;border-radius:8px;cursor:pointer">
-      Recharger
-    </button>
-  </div>`;
+  const box = document.createElement('div');
+  box.style.cssText = 'color:#ef4444;padding:40px;font-family:monospace;font-size:14px';
+  box.textContent = 'Erreur de démarrage. ' + err.message;
+  const b = document.createElement('button');
+  b.textContent = 'Recharger'; b.onclick = () => location.reload();
+  box.append(document.createElement('br'), b);
+  document.body.replaceChildren(box);
 });
