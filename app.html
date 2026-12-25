@@ -65,7 +65,17 @@
     <h2 class="screen-title">Nouveau groupe</h2>
     <input id="group-name-input" class="id-input plain" type="text" maxlength="24" placeholder="Nom du groupe" autocomplete="off" aria-label="Nom du groupe">
     <button id="btn-create-group" class="btn-primary">Créer</button>
-    <p class="hint">Jusqu'à 10 personnes. Le groupe continue même si celui qui l'a créé ferme l'application.</p>
+    <p class="hint">Jusqu'à 10 personnes. Tu en seras l'administrateur : toi seul pourras inviter et retirer quelqu'un. Le groupe continue même si celui qui l'a créé ferme l'application.</p>
+  </div>
+
+  <!-- ── Membres du groupe ───────────────────────────────────── -->
+  <div id="screen-members" class="screen">
+    <button class="back" id="btn-members-back">← Retour</button>
+    <h2 class="screen-title">Membres</h2>
+    <div id="member-list" class="conv-list"></div>
+    <p id="member-note" class="hint"></p>
+    <button id="btn-invite" class="btn-primary">Inviter quelqu'un</button>
+    <button id="btn-claim" class="btn-secondary">Devenir administrateur</button>
   </div>
 
   <!-- ── Inviter dans un groupe ──────────────────────────────── -->
@@ -85,7 +95,7 @@
         <span id="contact-label">Contact</span>
         <span id="presence" class="presence"></span>
       </div>
-      <button id="btn-invite" class="chat-btn" hidden>Inviter</button>
+      <button id="btn-members" class="chat-btn" hidden>Membres</button>
       <button id="btn-leave" class="chat-btn">Quitter</button>
     </header>
     <div id="safety-bar" class="safety-bar" hidden>
@@ -98,6 +108,11 @@
           <button id="btn-safety-diff" class="safety-btn ko">Différent</button>
         </div>
       </div>
+    </div>
+    <div id="past-bar" class="past-bar" role="status" hidden>
+      <span id="past-text"></span>
+      <button id="btn-past-yes" class="past-btn">Transmettre</button>
+      <button id="btn-past-no" class="chat-btn">Non</button>
     </div>
     <div id="messages" aria-live="polite"></div>
     <div class="chat-bottom">

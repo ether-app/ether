@@ -192,3 +192,16 @@ html, body { height: 100%; background: var(--bg); color: var(--text);
 .who.on::before { background: var(--green); }
 
 #veil { position: fixed; inset: 0; z-index: 500; background: var(--bg); display: flex; align-items: center; justify-content: center; }
+
+/* ── Transmettre les messages précédents ─────────────────────────── */
+.past-bar { position: absolute; top: 60px; left: 0; right: 0; z-index: 5; display: flex; align-items: center; gap: 8px;
+  padding: 10px 12px; background: var(--bg2); border-bottom: 1px solid var(--border); font-size: 13px; line-height: 1.35; }
+.past-bar span { flex: 1; min-width: 0; }
+.past-btn { background: var(--accent); color: #fff; border: none; border-radius: 8px; min-height: 36px; padding: 0 12px;
+  font-size: 13px; font-weight: 600; font-family: var(--font); cursor: pointer; flex-shrink: 0; }
+.past-btn:disabled { opacity: .4; }
+
+/* ── Membres ─────────────────────────────────────────────────────── */
+.member { cursor: default; }
+.member:hover { border-color: var(--border); }
+.chat-btn.danger { color: var(--red); border-color: var(--red); }

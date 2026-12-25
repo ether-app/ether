@@ -19,16 +19,16 @@ let _code     = null;  // code de sécurité affiché
 // ── Liens d'invitation ────────────────────────────────────────────────
 // Le fragment (#) n'est jamais envoyé au serveur web.
 //   #c=<contact>            → ajouter un contact
-//   #g=<secret>.<invitant>  → rejoindre un groupe
+//   #g=<groupe>.<invitant>.<code> → rejoindre un groupe (code absent : groupe sans administrateur)
 
 const _base       = () => location.origin + location.pathname;
 const _inviteLink = () => _base() + '#c=' + _identity.id;
-const _groupLink  = gid => _base() + '#g=' + gid.slice(2) + '.' + _identity.id;
+const _groupLink  = gid => _base() + '#g=' + [gid.slice(2), _identity.id, Store.group(gid).invite].filter(Boolean).join('.');
 
 function _parseInvite(text) {
   const t = (text || '').trim();
-  const g = t.match(/#g=([0-9a-f]{32})\.(e-[0-9a-f]{20})$/);
-  if (g) return { gid: 'g-' + g[1], id: g[2] };
+  const g = t.match(/#g=([0-9a-f]{32})\.(e-[0-9a-f]{20})(?:\.([0-9a-f]{16}))?$/);
+  if (g) return { gid: 'g-' + g[1], id: g[2], code: g[3] };
   const c = t.match(/(?:#c=|^)(e-[0-9a-f]{20})$/);
   return c ? { id: c[1] } : null;
 }
@@ -59,6 +59,10 @@ async function main() {
     onDelivery: m => UI.setDelivery(m.id, _delivery(m)),
     onPresence: _refresh,
     onMembers:  (g, text) => { _refresh(); if (text && _open === g.gid) UI.sysMsg(text); },
+    onRemoved:  (g, text) => {
+      if (_open === g.gid) _home(); else _refresh();
+      UI.alertToast(text || `L'administrateur t'a retiré du groupe « ${g.name} ».`);
+    },
     onBurned:   m => { if (_open === m.conv) UI.burnMessage(m.id); },
   });
 
@@ -101,7 +105,7 @@ function _accept(inv) {
   if (inv.id === _identity.id) return 'C\'est ton propre lien.';
   if (inv.gid) {
     if (Store.isEphemeral()) return 'Désactive le mode sans trace pour rejoindre un groupe.';
-    Sync.joinGroup(inv.gid, inv.id);
+    Sync.joinGroup(inv.gid, inv.id, inv.code);
     _openConv(inv.gid);
   } else {
     Sync.addContact(inv.id);
@@ -128,7 +132,7 @@ function _delivery(m) {
 
 function _view(m) {
   const mine = m.from === _identity.id;
-  return { ...m, mine, delivery: _delivery(m), who: !mine && m.to ? _nameOf(m.from) : '' };
+  return { ...m, mine, delivery: _delivery(m), who: mine || !m.to ? '' : _nameOf(m.from) + (m.via && m.via !== m.from ? ` · transmis par ${_nameOf(m.via)}` : '') };
 }
 
 function _home() {
@@ -142,6 +146,8 @@ function _refresh() {
     UI.setChatName(_title(_open));
     UI.setPresence(_people(_open).map(id => ({ name: _nameOf(id), on: Peer.isLinked(id) })));
     _refreshSafety();
+    _refreshPast();
+    _refreshMembers();
     return;
   }
   const row = conv => {
@@ -168,6 +174,52 @@ function _onMessage(m) {
   if (_open !== m.conv || document.hidden) Store.setUnread(m.conv, Store.unread(m.conv) + 1);
   if (!_open) _refresh();
   UI.notifyMessage(_title(m.conv), m.burn ? '🔥 Message à lecture unique' : m.text, m.isImage && !m.burn);
+}
+
+function _refreshMembers() {
+  const g = Store.group(_open);
+  if (!g) return;
+  const me = Sync.isAdmin(g);
+  const role = id => (g.admin === id ? 'Administrateur · ' : '');
+  UI.renderMembers({
+    list: [
+      { id: _identity.id, name: `${Store.name()} (toi)`, on: true, sub: role(_identity.id) + 'cet appareil' },
+      ...Object.keys(g.members).map(id => ({ id, name: _nameOf(id), on: Peer.isLinked(id), removable: me,
+        sub: role(id) + (Peer.isLinked(id) ? 'en ligne' : 'absent') })),
+    ],
+    note: me ? 'Retirer quelqu\'un annule aussi les anciens liens d\'invitation.'
+      : g.admin ? `Seul ${_nameOf(g.admin)} peut inviter ou retirer quelqu'un.`
+      : 'Ce groupe n\'a pas d\'administrateur : tout le monde peut inviter, personne ne peut retirer.',
+    canInvite: Sync.canInvite(g),
+    canClaim:  !g.admin && !g.pending,
+  }, async m => {
+    if (!confirm(`Retirer ${m.name} du groupe ? La conversation sera effacée de son appareil à sa prochaine connexion.`)) return;
+    await Sync.removeMember(g.gid, m.id);
+    _refresh();
+  });
+}
+
+// Membre en ligne à qui il manque les messages d'avant son arrivée
+const _pastRefused = new Set(); // refus valable jusqu'à la fermeture de l'app
+let _pastTarget = null, _pastBusy = false;
+function _refreshPast() {
+  const g = Store.group(_open);
+  _pastTarget = g && Object.keys(g.members).find(id =>
+    Peer.isLinked(id) && !_pastRefused.has(g.gid + id) && Sync.missingFor(g.gid, id).length) || null;
+  UI.setPastBar(_pastTarget && { name: _nameOf(_pastTarget), n: Sync.missingFor(g.gid, _pastTarget).length, busy: _pastBusy });
+}
+
+async function _sharePast() {
+  const gid = _open, id = _pastTarget;
+  if (!id || _pastBusy) return;
+  const total = Sync.missingFor(gid, id).length;
+  _pastBusy = true; _refreshPast();
+  let n = 0;
+  try { n = await Sync.sharePast(gid, id); } catch { /* départ en cours d'envoi : le bandeau reviendra */ }
+  _pastBusy = false;
+  if (_open === gid) UI.sysMsg(n >= total ? `Messages précédents transmis à ${_nameOf(id)}.`
+    : `${n} message(s) sur ${total} transmis à ${_nameOf(id)}. Demande-lui de fermer puis rouvrir ÉTHER, puis réessaie.`);
+  _refresh();
 }
 
 async function _refreshSafety() {
@@ -243,16 +295,25 @@ function _wireConnect() {
 }
 
 function _wireGroup() {
-  let inviting = null;
+  let inviting = null, busy = false;
   const invite = gid => { inviting = gid; UI.showGroupInvite(_title(gid), _groupLink(gid)); };
-  const create = () => {
-    const g = Sync.createGroup($('group-name-input').value);
+  const create = async () => {
+    if (busy) return;
+    busy = true;
+    const g = await Sync.createGroup($('group-name-input').value).finally(() => { busy = false; });
     $('group-name-input').value = '';
     invite(g.gid);
   };
   $('btn-create-group').addEventListener('click', create);
   $('group-name-input').addEventListener('keydown', e => { if (e.key === 'Enter') create(); });
   $('btn-invite').addEventListener('click', () => invite(_open));
+  $('btn-members').addEventListener('click', () => { UI.showScreen('screen-members'); _refreshMembers(); });
+  $('btn-members-back').addEventListener('click', () => _openConv(_open));
+  $('btn-claim').addEventListener('click', async () => {
+    if (!confirm('Devenir administrateur sur CET appareil ? Toi seul pourras inviter et retirer quelqu\'un. Ce rôle ne se transfère pas.')) return;
+    await Sync.claimAdmin(_open);
+    _refresh();
+  });
   $('btn-group-share').addEventListener('click', () => _share($('btn-group-share'), 'Rejoins notre groupe sur ÉTHER :', _groupLink(inviting)));
   $('btn-group-open-chat').addEventListener('click', () => _openConv(inviting));
 }
@@ -268,7 +329,8 @@ function _wireChat() {
 
   $('btn-leave').addEventListener('click', () => {
     const isGroup = !!Store.group(_open);
-    if (!confirm(isGroup ? 'Quitter ce groupe et effacer ses messages sur cet appareil ?' : 'Supprimer ce contact et ses messages sur cet appareil ?')) return;
+    const lead = isGroup && Sync.isAdmin(Store.group(_open)) ? 'Tu es l\'administrateur : après ton départ, plus personne ne pourra inviter ni retirer quelqu\'un. ' : '';
+    if (!confirm(isGroup ? lead + 'Quitter ce groupe et effacer ses messages sur cet appareil ?' : 'Supprimer ce contact et ses messages sur cet appareil ?')) return;
     if (isGroup) Sync.leaveGroup(_open); else Sync.removeContact(_open);
     _home();
   });
@@ -286,6 +348,9 @@ function _wireChat() {
     UI.alertToast('Codes différents : contact supprimé. Recommencez en scannant le QR code en personne.');
   });
   $('btn-safety-toggle').addEventListener('click', UI.toggleSafetyDetail);
+
+  $('btn-past-yes').addEventListener('click', _sharePast);
+  $('btn-past-no').addEventListener('click', () => { _pastRefused.add(_open + _pastTarget); _refreshPast(); });
 
   $('btn-burn').addEventListener('click', () => {
     _burn = !_burn;

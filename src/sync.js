@@ -42,9 +42,13 @@ export async function onLink(id, name) {
     await Peer.send(id, { t: 'contact' });
     for (const m of Store.messages(id)) if (m.from === _me.id && !m.burn && !m.have.includes(id)) await _sendDirect(m);
   }
-  for (const g of Store.groups()) if (g.members[id]) {
-    g.members[id].pub = Peer.pubOf(id) || g.members[id].pub;
-    await _sendSync(g, id);
+  for (const g of Store.groups()) {
+    if (g.members[id]) {
+      const known = !!g.members[id].pub;
+      g.members[id].pub = Peer.pubOf(id) || g.members[id].pub;
+      if (!known && isAdmin(g)) await _publish(g);
+      await _sendSync(g, id);
+    } else if (g.roster?.env[id]) await _sendRoster(g, id); // membre retiré qui ne le sait pas encore
   }
   Store.save();
   _cb.onPresence();
@@ -74,6 +78,10 @@ export async function onFrame(id, f) {
     case 'sync':    return _onSync(id, f);
     case 'want':    return _onWant(id, f);
     case 'gm':      return _onGroupMsg(id, f);
+    case 'roster':  return _onRoster(id, f);
+    case 'denied':  return _onDenied(id, f);
+    case 'past':    return _onPast(id, f);
+    case 'past-ok': return _onPastOk(id, f);
     case 'leave':   return _onLeave(id, f);
   }
 }
@@ -166,21 +174,24 @@ function _onBurned(id, f) {
 
 // ── Groupes ───────────────────────────────────────────────────────────
 
-export function createGroup(name) {
+/** Le créateur est l'administrateur. */
+export async function createGroup(name) {
   const g = { gid: 'g-' + Crypto.randomHex(16), name: _clean(name) || 'Groupe', members: {}, left: {} };
   Store.addGroup(g);
+  await claimAdmin(g.gid);
   return g;
 }
 
-/** Rejoint par lien : le secret du groupe (gid) + l'identifiant de l'invitant. */
-export function joinGroup(gid, inviter) {
+/** Rejoint par lien : identifiant du groupe, invitant, et code d'invitation (groupes avec administrateur). */
+export function joinGroup(gid, inviter, code) {
   if (!Store.group(gid)) Store.addGroup({ gid, name: 'Groupe', pending: true, members: {}, left: {} });
   const g = Store.group(gid);
-  if (!g.members[inviter]) {
+  if (g.pending && code) g.code = code;
+  if (!g.members[inviter] && (g.pending || !g.admin)) {
     g.members[inviter] = { pub: Peer.pubOf(inviter), name: Store.contact(inviter)?.name || '' };
     Store.save();
-    if (Peer.isLinked(inviter)) _sendSync(g, inviter).catch(() => {});
   }
+  if (g.pending && Peer.isLinked(inviter)) _sendSync(g, inviter).catch(() => {});
   return g;
 }
 
@@ -196,6 +207,7 @@ function _onLeave(id, f) {
   if (!g?.members[id]) return;
   const name = g.members[id].name;
   delete g.members[id]; g.left[id] = 1; Store.save();
+  if (isAdmin(g)) _publish(g).catch(() => {});
   _cb.onMembers(g, `${name || 'Un membre'} a quitté le groupe.`);
 }
 
@@ -206,7 +218,8 @@ function _sendSync(g, to) {
   for (const m of Store.messages(g.gid)) {
     if (m.from === to || m.to.includes(to)) have[m.id] = { f: m.from, h: [...new Set([_me.id, m.from, ...m.have])] };
   }
-  return Peer.send(to, { t: 'sync', gid: g.gid, name: g.pending ? null : g.name, members, have });
+  return Peer.send(to, { t: 'sync', gid: g.gid, name: g.pending ? null : g.name, members, have,
+                         rv: g.roster?.v || 0, code: g.pending ? g.code : undefined });
 }
 
 const _timers = new Map();
@@ -227,17 +240,32 @@ function _addMember(g, id, pub, name) {
 }
 
 async function _onSync(id, f) {
-  // Connaître le gid (128 bits, transmis seulement par le lien) vaut invitation
   const g = GROUP_ID.test(f.gid) && Store.group(f.gid);
   if (!g) return;
   let changed = false;
 
-  if (!g.members[id]) {
+  if (!g.members[id] && g.admin) {
+    // Seul l'administrateur fait entrer, et seulement avec le code en cours
+    if (g.roster?.env[id] && !isAdmin(g)) return _sendRoster(g, id);
+    // Sans code : lien d'avant l'administrateur (un membre déjà admis ignore ce refus)
+    if (!isAdmin(g)) return f.code ? undefined : Peer.send(id, { t: 'denied', gid: g.gid });
+    if (f.code !== g.invite) return Peer.send(id, { t: 'denied', gid: g.gid });
+    delete g.left[id]; delete g.removed[id];
+    if (!_addMember(g, id, Peer.pubOf(id), f.members?.[id]?.name)) return Peer.send(id, { t: 'denied', gid: g.gid, full: true });
+    await _publish(g);
+    changed = true;
+  } else if (!g.members[id]) {
+    // Groupe sans administrateur : connaître le gid (transmis par le lien) suffit
     delete g.left[id];
     if (!_addMember(g, id, Peer.pubOf(id), f.members?.[id]?.name)) return;
     changed = true;
   }
-  for (const [mid, m] of _entries(f.members)) {
+  // Listes de versions différentes : la plus récente l'emporte
+  const rv = g.roster?.v || 0;
+  if (rv > (f.rv || 0)) await _sendRoster(g, id);
+  else if ((f.rv || 0) > rv && !g.pending) await _sendSync(g, id);
+
+  for (const [mid, m] of g.admin ? [] : _entries(f.members)) {
     if (mid === _me.id || !PEER_ID.test(mid) || g.left[mid] || g.members[mid]?.pub) continue;
     let ok = false;
     try { ok = (await Crypto.pubToId(m.pub)) === mid; } catch {}
@@ -245,7 +273,7 @@ async function _onSync(id, f) {
     if (g.members[mid]) { g.members[mid].pub = m.pub; changed = true; }
     else if (_addMember(g, mid, m.pub, m.name)) changed = true;
   }
-  if (g.pending && _clean(f.name)) { g.name = _clean(f.name); delete g.pending; _cb.onMembers(g, null); }
+  if (g.pending && _clean(f.name)) { g.name = _clean(f.name); delete g.pending; delete g.code; Store.save(); _cb.onMembers(g, null); }
 
   const want = [];
   for (const [mid, info] of _entries(f.have)) {
@@ -318,4 +346,147 @@ async function _onGroupMsg(id, f) {
   Store.addMessage(m);
   _cb.onMessage(m);
   _announce(g); // accuse réception, et propose le message aux autres
+}
+
+// ── Transmettre les messages d'avant l'arrivée d'un membre ────────────
+// Décision explicite d'un membre. Contrairement aux enveloppes, l'auteur n'a
+// rien chiffré pour le nouveau : celui-ci doit croire le transmetteur sur
+// parole. Le message garde donc la trace `via`, affichée à l'écran.
+
+/** Messages reçus de première main que `id` n'a pas pu recevoir. */
+export function missingFor(gid, id) {
+  return Store.messages(gid).filter(m => !m.via && m.from !== id && !m.to.includes(id) && !m.shared?.includes(id));
+}
+
+/** Envoie ces messages à `id`. Renvoie le nombre réellement reçu. */
+export async function sharePast(gid, id) {
+  const list = missingFor(gid, id);
+  for (const m of list) {
+    await Peer.send(id, { t: 'past', gid, id: m.id, from: m.from, text: m.text, img: m.isImage, ts: m.ts, ttl: m.ttl });
+  }
+  for (let i = 0; i < 60 && list.some(m => !m.shared?.includes(id)) && Peer.isLinked(id); i++) {
+    await new Promise(ok => setTimeout(ok, 250));
+  }
+  return list.filter(m => m.shared?.includes(id)).length;
+}
+
+async function _onPast(id, f) {
+  const g = Store.group(f.gid);
+  if (!g?.members[id] || !_validBody(f) || !_validText(f.text, f.img === true)) return;
+  if (!PEER_ID.test(f.from) || f.from === _me.id) return;
+  if (!Store.message(f.id) && _expiry(f) > Date.now()) {
+    const m = { id: f.id, conv: g.gid, from: f.from, text: f.text, isImage: f.img === true, ts: f.ts, ttl: f.ttl,
+                expires: _expiry(f), to: [], have: [], via: id };
+    Store.addMessage(m);
+    _cb.onMessage(m);
+  }
+  await Peer.send(id, { t: 'past-ok', gid: g.gid, id: f.id });
+}
+
+function _onPastOk(id, f) {
+  const m = Store.message(f.id);
+  if (!m || m.conv !== f.gid || !Store.group(f.gid)?.members[id] || m.shared?.includes(id)) return;
+  (m.shared ||= []).push(id);
+  Store.save();
+}
+
+// ── Administrateur ────────────────────────────────────────────────────
+// L'administrateur publie la liste des membres, numérotée et chiffrée pour
+// chacun avec sa clé. N'importe quel membre peut la transmettre à un absent,
+// personne d'autre ne peut l'écrire. Un membre retiré la reçoit aussi : il
+// apprend son retrait et son application efface la conversation.
+//
+// Groupe d'avant la v1.6 (sans administrateur) : le premier qui prend le rôle
+// est retenu par les autres, qui n'en acceptent plus de second.
+
+export const isAdmin   = g => g.admin === _me.id;
+export const canInvite = g => !g.pending && (!g.admin || isAdmin(g));
+
+const _rosterCtx = (gid, admin, to, v) => JSON.stringify(['roster', gid, admin, to, v]);
+
+export async function claimAdmin(gid) {
+  const g = Store.group(gid);
+  if (!g || g.admin || g.pending) return;
+  g.admin   = _me.id;
+  g.removed = {};
+  g.invite  = Crypto.randomHex(8);
+  await _publish(g);
+}
+
+export async function removeMember(gid, id) {
+  const g = Store.group(gid);
+  const m = g?.members[id];
+  if (!m || !isAdmin(g)) return;
+  delete g.members[id];
+  if (m.pub) g.removed[id] = m.pub;
+  g.invite = Crypto.randomHex(8); // les anciens liens ne marchent plus
+  await _publish(g);
+  _cb.onMembers(g, `${m.name || 'Un membre'} a été retiré du groupe.`);
+}
+
+async function _publish(g) {
+  const v = g.v = (g.v || 0) + 1;
+  const members = { [_me.id]: { pub: _me.pubKeyB64, name: Store.name() } };
+  const to = { ...g.removed };
+  for (const [id, m] of Object.entries(g.members)) if (m.pub) { members[id] = { pub: m.pub, name: m.name }; to[id] = m.pub; }
+  const text = JSON.stringify({ name: g.name, members });
+  const env  = {};
+  for (const [id, pub] of Object.entries(to)) {
+    env[id] = await Crypto.encrypt(await Crypto.pairKey(_me, pub), text, _rosterCtx(g.gid, _me.id, id, v));
+  }
+  if (g.v !== v) return; // une version plus récente est déjà en cours
+  g.roster = { v, env };
+  Store.save();
+  for (const id of Object.keys(env)) if (Peer.isLinked(id)) _sendRoster(g, id).catch(() => {});
+}
+
+const _sendRoster = (g, to) => Peer.send(to, { t: 'roster', gid: g.gid, admin: g.admin, v: g.roster.v, env: g.roster.env });
+
+async function _onRoster(id, f) {
+  const g = GROUP_ID.test(f.gid) && Store.group(f.gid);
+  if (!g?.members[id] || !PEER_ID.test(f.admin) || !Number.isSafeInteger(f.v)) return;
+  if ((g.admin && g.admin !== f.admin) || isAdmin(g) || f.v <= (g.roster?.v || 0)) return;
+  const pub = f.admin === id ? Peer.pubOf(id) : g.members[f.admin]?.pub;
+  if (!pub) return;
+
+  let list;
+  try { list = JSON.parse(await Crypto.decrypt(await Crypto.pairKey(_me, pub), f.env[_me.id], _rosterCtx(g.gid, f.admin, _me.id, f.v))); }
+  catch { return; } // pas écrite par l'administrateur, ou abîmée
+  if (f.v <= (g.roster?.v || 0)) return; // une plus récente est arrivée pendant le déchiffrement
+
+  if (!list.members?.[_me.id]) { Store.removeConv(g.gid); _cb.onRemoved(g); return; }
+
+  const next = {};
+  for (const [mid, m] of _entries(list.members).slice(0, CONFIG.MAX_MEMBERS)) {
+    if (mid === _me.id || !PEER_ID.test(mid)) continue;
+    let ok = false;
+    try { ok = (await Crypto.pubToId(m.pub)) === mid; } catch {}
+    if (ok) next[mid] = { pub: m.pub, name: g.members[mid]?.name || _clean(m.name) };
+  }
+  const before = g.members, wasPending = g.pending, hadAdmin = g.admin;
+  const env = {};
+  for (const [mid, e] of _entries(f.env)) if (PEER_ID.test(mid) && typeof e === 'string') env[mid] = e;
+  Object.assign(g, { admin: f.admin, members: next, left: {}, roster: { v: f.v, env } });
+  if (_clean(list.name)) g.name = _clean(list.name);
+  delete g.pending; delete g.code;
+  Store.save();
+
+  const say = [];
+  if (!wasPending) {
+    for (const mid of Object.keys(next)) if (!before[mid]) say.push(`${next[mid].name || 'Un membre'} a rejoint le groupe.`);
+    for (const mid of Object.keys(before)) if (!next[mid]) say.push(`${before[mid].name || 'Un membre'} ne fait plus partie du groupe.`);
+    if (!hadAdmin) say.push(`${next[f.admin]?.name || 'Un membre'} est l'administrateur du groupe.`);
+  }
+  _cb.onMembers(g, null);
+  say.forEach(t => _cb.onMembers(g, t));
+  // Transmettre aux autres, y compris à un membre retiré relié ici
+  for (const mid of Object.keys(env)) if (mid !== id && mid !== f.admin && Peer.isLinked(mid)) _sendRoster(g, mid).catch(() => {});
+  _announce(g);
+}
+
+function _onDenied(id, f) {
+  const g = Store.group(f.gid);
+  if (!g?.pending || !g.members[id]) return;
+  Store.removeConv(g.gid);
+  _cb.onRemoved(g, f.full ? 'Ce groupe est complet.' : 'Ce lien n\'est plus valable. Demande un nouveau lien à l\'administrateur du groupe.');
 }
