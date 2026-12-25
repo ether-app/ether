@@ -1,4 +1,4 @@
-# ÉTHER v1.5
+# ÉTHER v1.6
 
 > Messagerie P2P éphémère : pas de serveur qui garde les messages, pas de compte, pas de numéro de téléphone.
 
@@ -15,8 +15,10 @@
 | Vérification | Clé reçue contrôlée contre l'ID appelé (coupure si différente) + code de sécurité à 25 chiffres à comparer de vive voix |
 | Invitation | Lien `app.html#c=<id>` (partage natif iOS/Android) ; le QR code contient ce lien ; connexion automatique à l'ouverture |
 | Photos | Compressées (1024 px, JPEG 0,72), chiffrées, envoyées en morceaux de 12 Ko ; seules les images `data:` sont affichées (pas d'URL externe) |
-| Groupes | Jusqu'à 10 membres, invitation par lien `app.html#g=<secret>.<invitant>`, aucun membre central : le groupe survit au départ de son créateur |
+| Groupes | Jusqu'à 10 membres, invitation par lien `app.html#g=<groupe>.<administrateur>.<code>`, aucun membre central : le groupe survit au départ de son créateur |
 | Distribution différée | Un message pour un absent attend chez l'expéditeur ; dans un groupe, un autre membre peut aussi le porter (enveloppe chiffrée pour le destinataire, infalsifiable) |
+| Administrateur | Le créateur du groupe. Seul à inviter et à retirer quelqu'un ; sa liste de membres est chiffrée pour chacun et transmissible par tous. Retirer change le code d'invitation et efface la conversation chez la personne retirée (si elle utilise l'app officielle). Un groupe d'avant la v1.6 n'en a pas : quelqu'un doit prendre le rôle |
+| Messages précédents | Un membre peut transmettre à un nouveau les messages d'avant son arrivée ; ils sont affichés « transmis par … », car l'auteur ne les a pas chiffrés pour lui |
 | Accusés | « en attente », « ✓ reçu », « ✓ reçu 1/2 » dans un groupe |
 | Voile | Le contenu est masqué quand l'app passe en arrière-plan |
 | Éphémère | Texte 24 h, photo 1 h (y compris dans les groupes) |
@@ -83,7 +85,7 @@ Audit initial et suivi des corrections : [SECURITY-AUDIT-2026-09-08.md](SECURITY
 ### Limites connues
 - **Deux personnes doivent se croiser en ligne** pour qu'un message passe : app fermée = rien n'arrive, et pas de notification push. Le différé fonctionne tant que l'expéditeur, ou un membre du groupe qui porte le message, croise le destinataire avant l'expiration.
 - **Photos de groupe** : leur copie pour les absents n'est pas enregistrée ; après un redémarrage, seul l'auteur peut les renvoyer.
-- **Lien de groupe** : il suffit pour entrer, et il n'y a pas d'exclusion de membre.
+- **Administrateur** : un seul par groupe, lié à un appareil, non transférable. Tant qu'un membre n'a pas reçu la nouvelle liste, il peut encore écrire à la personne retirée.
 - **Signalisation** : serveur public `0.peerjs.com` (tiers). Il ne voit pas les messages, mais l'app en dépend.
 - **Relais TURN** : ceux fournis par défaut par PeerJS ne répondaient pas le 2026-12-25. Entre deux réseaux très fermés (4G ↔ 4G, entreprise, hôtel), la liaison directe peut échouer.
 - **Identité par navigateur** : sur iPhone, Safari et l'app installée sur l'écran d'accueil ont chacun la leur. Vider les données du site la supprime.
@@ -94,5 +96,5 @@ Audit initial et suivi des corrections : [SECURITY-AUDIT-2026-09-08.md](SECURITY
 2. **Décision : appli native via Capacitor** pour avoir l'alerte de capture façon Snapchat (iOS) et le blocage des captures (Android `FLAG_SECURE`, astuce champ sécurisé sur iOS). Coût : Apple 99 €/an, Google 25 € une fois, Xcode, validation App Store.
 3. **Décision : héberger notre signalisation** (Fly.io gratuit recommandé, ou Hostinger) + un relais TURN. Le code serveur existe dans `server/` ; à durcir avant (Helmet, CORS restreint, rate limit, mise à jour de `ws`/`qs`).
 4. Envoi de fichiers (PDF, documents), puis notes vocales et appels audio/vidéo.
-5. Groupes : exclure un membre, renouveler le lien, code de sécurité entre membres.
+5. Groupes : second administrateur ou transfert du rôle, code de sécurité entre membres.
 6. Côté business : interroger 5 cibles (avocats, journalistes) avant d'investir davantage.

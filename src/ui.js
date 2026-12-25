@@ -70,12 +70,33 @@ export function showGroupInvite(name, link) {
 export function openChat({ name, isGroup }) {
   setChatName(name);
   document.getElementById('btn-burn').hidden   = isGroup; // lecture unique : messages directs uniquement
-  document.getElementById('btn-invite').hidden = !isGroup;
+  document.getElementById('btn-members').hidden = !isGroup;
   document.getElementById('btn-leave').textContent = isGroup ? 'Quitter' : 'Supprimer';
   document.getElementById('messages').innerHTML = '';
   showScreen('screen-chat');
 }
 export function setChatName(name) { document.getElementById('contact-label').textContent = name; }
+
+/** list : [{ id, name, sub, on, removable }] */
+export function renderMembers({ list, note, canInvite, canClaim }, onRemove) {
+  const box = document.getElementById('member-list');
+  box.innerHTML = '';
+  for (const m of list) {
+    const row  = _el('div', 'conv member');
+    const main = _el('div', 'conv-main');
+    main.append(_el('div', 'conv-name who' + (m.on ? ' on' : ''), m.name), _el('div', 'conv-sub', m.sub));
+    row.appendChild(main);
+    if (m.removable) {
+      const b = _el('button', 'chat-btn danger', 'Retirer');
+      b.addEventListener('click', () => onRemove(m));
+      row.appendChild(b);
+    }
+    box.appendChild(row);
+  }
+  document.getElementById('member-note').textContent = note;
+  document.getElementById('btn-invite').hidden = !canInvite;
+  document.getElementById('btn-claim').hidden  = !canClaim;
+}
 
 /** people : [{ name, on }] */
 export function setPresence(people) {
@@ -194,9 +215,21 @@ export function showSafetyCode(code, verified) {
 export function hideSafetyCode() { document.getElementById('safety-bar').hidden = true; _fitMessages(); }
 export function toggleSafetyDetail() { document.getElementById('safety-bar').classList.toggle('open'); _fitMessages(); }
 
-// La liste des messages commence sous le bandeau du code de sécurité
+/** Propose de transmettre `n` messages à `name` ; null pour masquer. */
+export function setPastBar(offer) {
+  const bar = document.getElementById('past-bar');
+  bar.hidden = !offer;
+  if (offer) {
+    document.getElementById('past-text').textContent = `${offer.name} n'a pas ${offer.n > 1 ? `les ${offer.n} messages` : 'le message'} d'avant son arrivée.`;
+    document.getElementById('btn-past-yes').disabled = !!offer.busy;
+  }
+  _fitMessages();
+}
+
+// La liste des messages commence sous le bandeau affiché
 function _fitMessages() {
-  const bar = document.getElementById('safety-bar');
+  const past = document.getElementById('past-bar');
+  const bar  = past.hidden ? document.getElementById('safety-bar') : past;
   const box = document.getElementById('messages');
   box.style.top = bar.hidden ? '' : (60 + bar.offsetHeight) + 'px';
 }
@@ -307,7 +340,7 @@ function _tickTTL(el, msg) {
     if (!el.isConnected) return; // conversation fermée
     const left = msg.expires - Date.now();
     if (left <= 0)         { el.classList.add('gone'); setTimeout(() => el.remove(), 900); return; }
-    if (left < 3_600_000 && !el._label)  el.classList.add('soon');
+    if (left < msg.ttl * 0.1 && !el._label) el.classList.add('soon');
     ttlEl.textContent = el._label || (el._delivery ? el._delivery + ' · ' : '') + _fmt(left);
     setTimeout(tick, 1000);
   };
