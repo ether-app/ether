@@ -17,7 +17,7 @@ const CONFIG = {
   PHOTO_MAX_PX:     1024,  // résolution max avant compression
   PHOTO_QUALITY:    0.72,  // qualité JPEG
 
-  VERSION: '1.6.1',
+  VERSION: '1.6.2',
 };
 
 export default CONFIG;
