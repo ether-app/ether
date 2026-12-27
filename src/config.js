@@ -17,7 +17,11 @@ const CONFIG = {
   PHOTO_MAX_PX:     1024,  // résolution max avant compression
   PHOTO_QUALITY:    0.72,  // qualité JPEG
 
-  VERSION: '1.6.3',
+  // Chemins de secours (boîtier LoRa, passerelle satellite) : prêts mais éteints
+  // tant qu'ils n'ont pas été essayés avec de vrais boîtiers. Voir docs/CHEMINS.md
+  RADIO: false,
+
+  VERSION: '1.7.0',
 };
 
 export default CONFIG;

@@ -1,4 +1,4 @@
-# ÉTHER v1.6
+# ÉTHER v1.7
 
 > Messagerie P2P éphémère : pas de serveur qui garde les messages, pas de compte, pas de numéro de téléphone.
 
@@ -19,6 +19,8 @@
 | Distribution différée | Un message pour un absent attend chez l'expéditeur ; dans un groupe, un autre membre peut aussi le porter (enveloppe chiffrée pour le destinataire, infalsifiable) |
 | Administrateur | Le créateur du groupe. Seul à inviter et à retirer quelqu'un ; sa liste de membres est chiffrée pour chacun et transmissible par tous. Retirer change le code d'invitation et efface la conversation chez la personne retirée (si elle utilise l'app officielle). Un groupe d'avant la v1.6 n'en a pas : quelqu'un doit prendre le rôle |
 | Messages précédents | Un membre peut transmettre à un nouveau les messages d'avant son arrivée ; ils sont affichés « transmis par … », car l'auteur ne les a pas chiffrés pour lui |
+| Messages rapides ⚡ | Groupes : « Bien arrivé », « En retard », « Besoin d'aide », position. Ouvrir la carte transmet la position à Apple Plans |
+| Chemins de secours | LoRa et passerelle satellite : code prêt mais éteint, voir [docs/CHEMINS.md](docs/CHEMINS.md) |
 | Accusés | « en attente », « ✓ reçu », « ✓ reçu 1/2 » dans un groupe |
 | Voile | Le contenu est masqué quand l'app passe en arrière-plan |
 | Éphémère | Texte 24 h, photo 1 h (y compris dans les groupes) |
@@ -41,6 +43,8 @@ ether/
 │   ├── store.js        Contacts, groupes, messages par conversation (localStorage ou mémoire en mode sans trace)
 │   ├── peer.js         Liaisons directes (une par personne) : clés, vérification, reconnexion
 │   ├── sync.js         Messages directs et groupes, distribution différée, accusés
+│   ├── radio/         Chemins de secours : colis compact, passerelle, boîtier Meshtastic
+│   ├── vendor/        Bibliothèques embarquées (démarrage sans Internet)
 │   ├── ui.js           Écrans, rendu, bandeau de sécurité, lecture unique
 │   ├── app.js          Orchestrateur
 │   └── style.css       UI sombre

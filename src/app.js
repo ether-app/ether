@@ -64,10 +64,12 @@ async function main() {
       UI.alertToast(text || `L'administrateur t'a retiré du groupe « ${g.name} ».`);
     },
     onBurned:   m => { if (_open === m.conv) UI.burnMessage(m.id); },
+    onRadio:    (id, f) => _radio?.onFrame(id, f),
+    onSent:     (g, m) => _radio?.outgoing(g, m).catch(e => console.warn('[radio]', e?.message)),
   });
 
   UI.setBurnHandler(m => Sync.burned(m));
-  _wireHome(); _wireProfile(); _wireConnect(); _wireGroup(); _wireChat(); _wireVeil();
+  _wireHome(); _wireProfile(); _wireConnect(); _wireGroup(); _wireChat(); _wireQuick(); _wireVeil();
 
   Peer.init(_identity, {
     myName:   Store.name,
@@ -87,6 +89,7 @@ async function main() {
 
   // Pas d'attente : tant que la demande reste sans réponse, rien ne serait affiché
   UI.requestNotifPermission();
+  if (CONFIG.RADIO) _startRadio().catch(e => console.warn('[radio]', e?.message));
   _start();
 }
 
@@ -133,7 +136,7 @@ function _delivery(m) {
 
 function _view(m) {
   const mine = m.from === _identity.id;
-  return { ...m, mine, delivery: _delivery(m), who: (mine && !m.via) || !m.to ? '' : (mine ? 'Toi' : _nameOf(m.from)) + (m.via && m.via !== m.from ? ` · transmis par ${_nameOf(m.via)}` : '') };
+  return { ...m, mine, delivery: _delivery(m), who: (mine && !m.via) || !m.to ? '' : (mine ? 'Toi' : _nameOf(m.from)) + (m.via && m.via !== m.from ? ` · transmis par ${_nameOf(m.via)}` : '') + (m.radio ? ' · 📡 radio' : '') };
 }
 
 function _home() {
@@ -372,6 +375,48 @@ async function _sendMsg() {
   input.value = ''; // tout de suite : un double appui n'envoie pas deux fois
   try { await _send(_open, text, false); }
   catch (err) { input.value = text; UI.sysMsg('Non envoyé : ' + err.message + '.'); }
+}
+
+function _sendPosition() {
+  const conv = _open;
+  if (!navigator.geolocation) { UI.sysMsg('Position indisponible sur cet appareil.'); return; }
+  UI.sysMsg('Recherche de ta position…');
+  navigator.geolocation.getCurrentPosition(
+    ({ coords: c }) => _send(conv, `📍 Ma position : ${c.latitude.toFixed(5)}, ${c.longitude.toFixed(5)} (à ${Math.round(c.accuracy)} m près)`, false)
+      .catch(err => UI.sysMsg('Non envoyé : ' + err.message + '.')),
+    err => UI.sysMsg(err.code === 1 ? 'Position refusée : autorise la localisation pour ÉTHER dans les réglages.' : 'Position introuvable. Réessaie à ciel ouvert.'),
+    { enableHighAccuracy: true, timeout: 20_000, maximumAge: 15_000 });
+}
+
+function _wireQuick() {
+  $('btn-quick').addEventListener('click', () => UI.setQuick($('quick-bar').hidden));
+  document.querySelectorAll('[data-quick]').forEach(b => b.addEventListener('click', () => {
+    UI.setQuick(false);
+    _send(_open, b.dataset.quick, false).catch(err => UI.sysMsg('Non envoyé : ' + err.message + '.'));
+  }));
+  $('btn-position').addEventListener('click', () => { UI.setQuick(false); _sendPosition(); });
+}
+
+// ── Boîtier radio (éteint par défaut, voir config.js) ─────────────────
+
+let _radio = null;
+async function _startRadio() {
+  const [Radio, Mesh] = await Promise.all([import('./radio/radio.js'), import('./radio/meshtastic.js')]);
+  const btn = $('btn-radio');
+  Radio.init(_identity, () => { btn.textContent = Radio.isOn() ? `📡 ${Radio.name()} relié · couper` : 'Relier un boîtier radio'; });
+  _radio = Radio;
+  await Sync.ensureRadioKeys();
+  btn.hidden = false;
+  btn.addEventListener('click', async () => {
+    if (Radio.isOn()) { Radio.detach().close(); return; }
+    if (!Mesh.isSupported()) { UI.alertToast('Bluetooth absent de ce navigateur : utilise Bluefy sur iPhone, Chrome ailleurs.'); return; }
+    try {
+      Radio.attach(await Mesh.connect({
+        onPacket: (from, bytes) => Radio.receive(from, bytes).catch(e => console.warn('[radio]', e?.message)),
+        onClose:  () => { if (Radio.isOn()) { Radio.detach(); UI.alertToast('Boîtier radio déconnecté.'); } },
+      }));
+    } catch (e) { if (e?.name !== 'NotFoundError') UI.alertToast('Boîtier non relié : ' + (e?.message || 'erreur Bluetooth')); }
+  });
 }
 
 async function _sendPhoto() {

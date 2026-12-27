@@ -75,9 +75,15 @@ export function openChat({ name, isGroup }) {
   setChatName(name);
   document.getElementById('btn-burn').hidden   = isGroup; // lecture unique : messages directs uniquement
   document.getElementById('btn-members').hidden = !isGroup;
+  document.getElementById('btn-quick').hidden   = !isGroup;
+  setQuick(false);
   document.getElementById('btn-leave').textContent = isGroup ? 'Quitter' : 'Supprimer';
   document.getElementById('messages').innerHTML = '';
   showScreen('screen-chat');
+}
+export function setQuick(on) {
+  document.getElementById('quick-bar').hidden = !on;
+  document.getElementById('btn-quick').setAttribute('aria-expanded', String(on));
 }
 export function setChatName(name) { document.getElementById('contact-label').textContent = name; }
 
@@ -334,6 +340,12 @@ function _appendMsg(msg, scroll) {
     txt.className = 'msg-text';
     txt.textContent = msg.text;
     el.appendChild(txt);
+    const at = /^📍 Ma position : (-?\d{1,2}\.\d{1,6}), (-?\d{1,3}\.\d{1,6})/.exec(msg.text);
+    if (at) {
+      const a = _el('a', 'msg-link', 'Voir sur la carte');
+      a.href = `https://maps.apple.com/?q=${at[1]},${at[2]}`; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      el.appendChild(a);
+    }
   }
 
   const ttlEl     = document.createElement('div');

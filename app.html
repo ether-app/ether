@@ -43,6 +43,7 @@
       <input type="checkbox" id="chk-notrace">
       <span><strong>Mode sans trace</strong><br>Rien n'est enregistré sur l'appareil. Nouvelle identité à chaque ouverture, donc pas de groupe. L'activer efface tes conversations.</span>
     </label>
+    <button id="btn-radio" class="btn-secondary" hidden>Relier un boîtier radio</button>
     <p id="app-version" class="hint"></p>
   </div>
 
@@ -116,9 +117,16 @@
       <button id="btn-past-no" class="chat-btn">Non</button>
     </div>
     <div id="messages" aria-live="polite"></div>
+    <div id="quick-bar" class="quick-bar" hidden>
+      <button class="quick" data-quick="👍 Bien arrivé">👍 Bien arrivé</button>
+      <button class="quick" data-quick="🕐 Je suis en retard">🕐 En retard</button>
+      <button class="quick" data-quick="🆘 J'ai besoin d'aide">🆘 Besoin d'aide</button>
+      <button class="quick" id="btn-position">📍 Ma position</button>
+    </div>
     <div class="chat-bottom">
       <button id="btn-photo" class="btn-icon-chat" title="Photo" aria-label="Envoyer une photo">📷</button>
       <button id="btn-burn" class="btn-icon-chat" title="Lecture unique : le message est détruit après lecture" aria-label="Lecture unique" aria-pressed="false">🔥</button>
+      <button id="btn-quick" class="btn-icon-chat" title="Messages rapides" aria-label="Messages rapides" aria-expanded="false">⚡</button>
       <input id="msg-input" type="text" placeholder="Message..." class="msg-input" autocomplete="off" aria-label="Message">
       <button id="btn-send" class="btn-send" aria-label="Envoyer">↑</button>
     </div>
@@ -139,9 +147,9 @@
   </div>
 
   <!-- CDN -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+  <script src="src/vendor/qrcode.min.js"></script>
+  <script src="src/vendor/peerjs.min.js"></script>
+  <script src="src/vendor/jsQR.js"></script>
   <script type="module" src="src/app.js"></script>
   <script>
     if ('serviceWorker' in navigator) {
