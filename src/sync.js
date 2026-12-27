@@ -82,6 +82,7 @@ export async function onFrame(id, f) {
     case 'denied':  return _onDenied(id, f);
     case 'past':    return _onPast(id, f);
     case 'past-ok': return _onPastOk(id, f);
+    case 'radio':   return _cb.onRadio?.(id, f);
     case 'leave':   return _onLeave(id, f);
   }
 }
@@ -207,7 +208,7 @@ function _onLeave(id, f) {
   if (!g?.members[id]) return;
   const name = g.members[id].name;
   delete g.members[id]; g.left[id] = 1; Store.save();
-  if (isAdmin(g)) _publish(g).catch(() => {});
+  if (isAdmin(g)) { g.rk = null; _publish(g).catch(() => {}); }
   _cb.onMembers(g, `${name || 'Un membre'} a quitté le groupe.`);
 }
 
@@ -327,6 +328,7 @@ export async function sendGroup(gid, text, isImage) {
   Store.addMessage(m);
   // En arrière-plan : une photo lente vers l'un ne bloque pas les autres
   for (const id of to) if (Peer.isLinked(id)) _sendGroupMsg(g, m, id).catch(() => {});
+  _cb.onSent?.(g, m);
   return m;
 }
 
@@ -438,6 +440,7 @@ export async function removeMember(gid, id) {
   delete g.members[id];
   if (m.pub) g.removed[id] = m.pub;
   g.invite = Crypto.randomHex(8); // les anciens liens ne marchent plus
+  g.rk = null;                    // ni l'ancienne clé radio
   await _publish(g);
   _cb.onMembers(g, `${m.name || 'Un membre'} a été retiré du groupe.`);
 }
@@ -447,10 +450,11 @@ async function _publish(g) {
   const members = { [_me.id]: { pub: _me.pubKeyB64, name: Store.name() } };
   const to = { ...g.removed };
   for (const [id, m] of Object.entries(g.members)) if (m.pub) { members[id] = { pub: m.pub, name: m.name }; to[id] = m.pub; }
-  const text = JSON.stringify({ name: g.name, members });
+  g.rk ||= Crypto.randomHex(16);
+  const text = id => JSON.stringify({ name: g.name, members, ...(members[id] ? { radio: g.rk } : {}) });
   const env  = {};
   for (const [id, pub] of Object.entries(to)) {
-    env[id] = await Crypto.encrypt(await Crypto.pairKey(_me, pub), text, _rosterCtx(g.gid, _me.id, id, v));
+    env[id] = await Crypto.encrypt(await Crypto.pairKey(_me, pub), text(id), _rosterCtx(g.gid, _me.id, id, v));
   }
   if (g.v !== v) return; // une version plus récente est déjà en cours
   g.roster = { v, env };
@@ -485,6 +489,7 @@ async function _onRoster(id, f) {
   const env = {};
   for (const [mid, e] of _entries(f.env)) if (PEER_ID.test(mid) && typeof e === 'string') env[mid] = e;
   Object.assign(g, { admin: f.admin, members: next, left: {}, roster: { v: f.v, env } });
+  g.rk = /^[0-9a-f]{32}$/.test(list.radio) ? list.radio : null;
   if (_clean(list.name)) g.name = _clean(list.name);
   delete g.pending; delete g.code;
   Store.save();
@@ -507,4 +512,31 @@ function _onDenied(id, f) {
   if (!g?.pending || !g.members[id]) return;
   Store.removeConv(g.gid);
   _cb.onRemoved(g, f.full ? 'Ce groupe est complet.' : 'Ce lien n\'est plus valable. Demande un nouveau lien à l\'administrateur du groupe.');
+}
+
+// ── Chemins de secours (voir radio/) ──────────────────────────────────
+
+/** Administrateur d'un groupe d'avant la v1.7 : distribue la clé radio. */
+export async function ensureRadioKeys() {
+  for (const g of Store.groups()) if (isAdmin(g) && !g.rk) await _publish(g);
+}
+
+/** Message arrivé par un chemin de secours, signature déjà vérifiée. Vrai s'il est (ou était) bien reçu. */
+export function radioMessage(g, p) {
+  const f = { id: p.id, ts: p.ts, ttl: CONFIG.TTL.text };
+  if (!_validBody(f) || !_validText(p.text, false) || _expiry(f) <= Date.now()) return false;
+  const known = Store.message(p.id);
+  if (known) return known.conv === g.gid && known.from === p.from;
+  const m = { ...f, conv: g.gid, from: p.from, text: p.text, isImage: false, expires: _expiry(f), radio: true,
+              to: [_me.id, ...Object.keys(g.members)].filter(id => id !== p.from).sort(), have: [] };
+  Store.addMessage(m);
+  _cb.onMessage(m);
+  _announce(g);
+  return true;
+}
+
+export function radioAck(g, from, id) {
+  const m = Store.message(id);
+  if (!m || m.conv !== g.gid || m.from !== _me.id || !m.to?.includes(from) || m.have.includes(from)) return;
+  m.have.push(from); Store.save(); _cb.onDelivery(m);
 }

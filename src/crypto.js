@@ -124,6 +124,28 @@ export function pairKey(identity, theirPubB64) {
   return _pairKeys.get(theirPubB64);
 }
 
+export async function hkdf(secret, info, bits) {
+  const k = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new TextEncoder().encode(info) }, k, bits));
+}
+
+// Clé de signature courte (chemins radio), distincte de la clé de chiffrement
+const _macKeys = new WeakMap(); // clé privée → Map(clé publique → clé)
+export function pairMacKey(identity, theirPubB64) {
+  if (!_macKeys.has(identity.privateKey)) _macKeys.set(identity.privateKey, new Map());
+  const mine = _macKeys.get(identity.privateKey);
+  if (!mine.has(theirPubB64)) {
+    const p = (async () => {
+      const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: await importPub(theirPubB64) }, identity.privateKey, 256);
+      return crypto.subtle.importKey('raw', await hkdf(bits, 'ether-radio-mac', 256), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    })();
+    p.catch(() => mine.delete(theirPubB64));
+    mine.set(theirPubB64, p);
+  }
+  return mine.get(theirPubB64);
+}
+
 export function randomHex(bytes) {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes))).map(b => b.toString(16).padStart(2, '0')).join('');
 }
