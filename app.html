@@ -20,6 +20,28 @@
     <button id="btn-name-ok" class="btn-primary">Continuer</button>
   </div>
 
+  <!-- ── Verrou ──────────────────────────────────────────────── -->
+  <div id="screen-lock" class="screen">
+    <div class="logo">ÉTHER</div>
+    <h2 class="screen-title">Ton code</h2>
+    <input id="lock-input" class="id-input plain" type="password" autocomplete="current-password" aria-label="Code d'ouverture">
+    <button id="btn-unlock" class="btn-primary">Ouvrir</button>
+    <p id="lock-status" class="status-msg err" role="status"></p>
+    <button id="btn-forgot" class="btn-secondary">Code oublié : tout effacer</button>
+  </div>
+
+  <!-- ── Choisir un code ─────────────────────────────────────── -->
+  <div id="screen-code" class="screen">
+    <button class="back" data-home>← Retour</button>
+    <h2 class="screen-title">Protéger par un code</h2>
+    <p class="hint">Tes conversations seront chiffrées sur cet appareil. Le code est demandé à chaque ouverture. Une phrase protège bien mieux que six chiffres.</p>
+    <input id="code-a" class="id-input plain" type="password" autocomplete="new-password" placeholder="Code ou phrase" aria-label="Code">
+    <input id="code-b" class="id-input plain" type="password" autocomplete="new-password" placeholder="Encore une fois" aria-label="Confirmer le code">
+    <button id="btn-code-ok" class="btn-primary">Protéger</button>
+    <p id="code-status" class="status-msg err" role="status"></p>
+    <p class="hint">Code oublié = conversations et identité perdues. Personne ne peut les récupérer, pas même nous.</p>
+  </div>
+
   <!-- ── Accueil : conversations ─────────────────────────────── -->
   <div id="screen-home" class="screen active">
     <div class="logo">ÉTHER</div>
@@ -39,6 +61,7 @@
     <button id="btn-copy" class="btn-primary">Partager mon lien</button>
     <p class="hint share-hint">À distance : envoie ton lien par SMS ou messagerie, puis vérifiez le code de sécurité au téléphone.</p>
     <button id="btn-rename" class="btn-secondary">Changer mon prénom</button>
+    <button id="btn-code" class="btn-secondary">Protéger par un code</button>
     <label class="notrace">
       <input type="checkbox" id="chk-notrace">
       <span><strong>Mode sans trace</strong><br>Rien n'est enregistré sur l'appareil. Nouvelle identité à chaque ouverture, donc pas de groupe. L'activer efface tes conversations.</span>
@@ -76,6 +99,14 @@
     <h2 class="screen-title">Membres</h2>
     <div id="member-list" class="conv-list"></div>
     <p id="member-note" class="hint"></p>
+    <div id="group-settings" class="group-settings" hidden>
+      <label>Effacer les messages après
+        <select id="set-ttl"><option value="3600000">1 heure</option><option value="86400000">24 heures</option><option value="259200000">3 jours</option><option value="604800000">7 jours</option></select></label>
+      <label>Taille du groupe
+        <select id="set-max"><option value="10">10 personnes</option><option value="25">25 personnes</option></select></label>
+      <label>Annonces : je suis seul à écrire <input type="checkbox" id="set-quiet"></label>
+      <p class="hint">Valable pour les prochains messages. Tous les membres doivent avoir la version 1.8 ou plus.</p>
+    </div>
     <button id="btn-invite" class="btn-primary">Inviter quelqu'un</button>
     <button id="btn-claim" class="btn-secondary">Devenir administrateur</button>
   </div>

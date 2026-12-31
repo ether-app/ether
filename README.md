@@ -40,6 +40,7 @@ ether/
 │   ├── config.js       Serveur de signalisation, TTL, version
 │   ├── crypto.js       Identité, ECDH, AES-GCM, code de sécurité, base64 par blocs, filtre images
 │   ├── chunks.js       Découpage / réassemblage des gros messages
+│   ├── vault.js        Stockage chiffré par un code (facultatif)
 │   ├── store.js        Contacts, groupes, messages par conversation (localStorage ou mémoire en mode sans trace)
 │   ├── peer.js         Liaisons directes (une par personne) : clés, vérification, reconnexion
 │   ├── sync.js         Messages directs et groupes, distribution différée, accusés
@@ -48,7 +49,7 @@ ether/
 │   ├── ui.js           Écrans, rendu, bandeau de sécurité, lecture unique
 │   ├── app.js          Orchestrateur
 │   └── style.css       UI sombre
-└── server/             Serveur de signalisation PeerJS (non déployé, cf. Reprise)
+└── server/             Mise en relation + relais, sans journaux (non déployé, cf. docs/SERVEUR.md)
 ```
 
 ## Démarrage local
@@ -71,8 +72,10 @@ Penser à incrémenter `VERSION` dans `sw.js` (et `config.js`) pour forcer la mi
 |---|---|
 | Transport | WebRTC DTLS (natif) |
 | Application | ECDH P-256 → AES-GCM 256, clé par paire d'appareils |
+| Clés temporaires (v1.8) | Chaque liaison ajoute une clé jetable ; les enveloppes portées utilisent une clé renouvelée chaque jour, détruite après huit jours. Format maison, **à faire relire par un spécialiste**. Sans clé connue du destinataire (v1.7, ou jamais croisé), retour à la clé d'identité |
 | Anti-interception | ID = empreinte de la clé (vérifié automatiquement) + code de sécurité comparé de vive voix |
-| Stockage | Aucun serveur ; localStorage avec purge TTL, ou mémoire seule (sans trace) |
+| Stockage | Aucun serveur ; localStorage avec purge TTL, ou mémoire seule (sans trace). Code d'ouverture facultatif (v1.8) : tout est chiffré, PBKDF2 600 000 tours |
+| Notifications | « Nouveau message », sans prénom ni contenu |
 | Images | Seules les images incluses dans le message (`data:image/...`) sont affichées |
 
 Audit initial et suivi des corrections : [SECURITY-AUDIT-2026-09-08.md](SECURITY-AUDIT-2026-09-08.md).
@@ -86,6 +89,11 @@ Audit initial et suivi des corrections : [SECURITY-AUDIT-2026-09-08.md](SECURITY
 - Testé en simulation : trois navigateurs isolés (Chromium), serveur local et serveur public. **Pas encore testé sur de vrais téléphones.**
 - Incompatible avec la v1.4 : tout le monde doit avoir la v1.5 (fermer et rouvrir l'app deux fois).
 
+### Ce qu'il ne faut pas promettre
+- **« Zéro serveur »** : GitHub (l'app), PeerJS (mise en relation) et un serveur STUN de Google voient des adresses IP.
+- **« Anonyme »** : les contacts voient aussi l'adresse IP tant que `RELAY_ONLY` n'est pas en service, et l'identifiant est fixe.
+- **« Aucune trace »** : captures d'écran, et stockage lisible sur l'appareil sans code d'ouverture.
+
 ### Limites connues
 - **Deux personnes doivent se croiser en ligne** pour qu'un message passe : app fermée = rien n'arrive, et pas de notification push. Le différé fonctionne tant que l'expéditeur, ou un membre du groupe qui porte le message, croise le destinataire avant l'expiration.
 - **Photos de groupe** : leur copie pour les absents n'est pas enregistrée ; après un redémarrage, seul l'auteur peut les renvoyer.
@@ -97,8 +105,8 @@ Audit initial et suivi des corrections : [SECURITY-AUDIT-2026-09-08.md](SECURITY
 
 ### Prochaines étapes, par priorité
 1. **Test réel à trois** sur téléphones, puis correction de ce qui gêne.
-2. **Décision : appli native via Capacitor** pour avoir l'alerte de capture façon Snapchat (iOS) et le blocage des captures (Android `FLAG_SECURE`, astuce champ sécurisé sur iOS). Coût : Apple 99 €/an, Google 25 € une fois, Xcode, validation App Store.
-3. **Décision : héberger notre signalisation** (Fly.io gratuit recommandé, ou Hostinger) + un relais TURN. Le code serveur existe dans `server/` ; à durcir avant (Helmet, CORS restreint, rate limit, mise à jour de `ws`/`qs`).
+2. **Décision : appli native via Capacitor** (plan : `docs/NATIF.md`) pour avoir l'alerte de capture façon Snapchat (iOS) et le blocage des captures (Android `FLAG_SECURE`, astuce champ sécurisé sur iOS). Coût : Apple 99 €/an, Google 25 € une fois, Xcode, validation App Store.
+3. **Décision : héberger notre signalisation** (Fly.io gratuit recommandé, ou Hostinger) + un relais TURN. Prêt dans `server/`, marche à suivre dans `docs/SERVEUR.md`.
 4. Envoi de fichiers (PDF, documents), puis notes vocales et appels audio/vidéo.
 5. Groupes : second administrateur ou transfert du rôle, code de sécurité entre membres.
 6. Côté business : interroger 5 cibles (avocats, journalistes) avant d'investir davantage.

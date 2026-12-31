@@ -33,6 +33,7 @@ export function init(identity, callbacks, targets) {
   _boot();
   setInterval(_dialMissing, 3000);
   setInterval(_heartbeat, PING_EVERY);
+  if (CONFIG.ICE_URL) setInterval(() => { if (Date.now() - _iceAt > 3 * 3600_000) _loadIce(); }, 30_000);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { _hiddenAt = Date.now(); return; }
     _wake(Date.now() - _hiddenAt > 30_000);
@@ -41,7 +42,7 @@ export function init(identity, callbacks, targets) {
   // Fermeture de la page : prévenir tout de suite, au lieu de laisser les autres attendre une coupure
   window.addEventListener('pagehide', () => {
     _links.forEach(set => [...set].forEach(l => l.c.close()));
-    if (!_peer.destroyed) _peer.disconnect();
+    if (_peer && !_peer.destroyed) _peer.disconnect();
   });
   window.addEventListener('pageshow', e => { if (e.persisted) _wake(true); });
 }
@@ -58,10 +59,27 @@ function _token() {
   } catch { return Crypto.randomHex(12); }
 }
 
-function _boot() {
+// Relais à nous : identifiants valables quelques heures, demandés au démarrage
+let _ice = null, _booting = false;
+async function _loadIce() {
+  if (!CONFIG.ICE_URL) return;
+  let servers = [];
+  try { servers = (await (await fetch(CONFIG.ICE_URL, { signal: AbortSignal.timeout(8000) })).json()).iceServers; } catch { /* hors ligne */ }
+  // Sans relais, RELAY_ONLY ne se rabat jamais sur une liaison directe : l'adresse IP resterait visible
+  if (servers?.length || !_ice) _ice = { iceServers: servers || [], ...(CONFIG.RELAY_ONLY ? { iceTransportPolicy: 'relay' } : {}) };
+  _iceAt = servers?.length ? Date.now() : 0;
+  if (_peer) _peer.options.config = _ice;
+}
+let _iceAt = 0;
+
+async function _boot() {
+  if (_booting) return;
+  _booting = true;
+  await _loadIce();
+  _booting = false;
   const p = _peer = new Peer(_identity.id, {
     host: CONFIG.SIGNAL_HOST, port: CONFIG.SIGNAL_PORT, path: CONFIG.SIGNAL_PATH,
-    secure: CONFIG.SIGNAL_SECURE, token: _token(), debug: 0,
+    secure: CONFIG.SIGNAL_SECURE, token: _token(), debug: 0, ...(_ice ? { config: _ice } : {}),
   });
   p.on('open',       () => { _cb.onStatus('online'); _retry.clear(); _dialMissing(); });
   p.on('connection', c  => _wire(c));
@@ -84,6 +102,7 @@ function _boot() {
 // Retour au premier plan : iOS a pu couper les connexions sans prévenir
 function _wake(long) {
   _retry.clear();
+  if (!_peer) return;
   if (_peer.destroyed) _boot();
   else if (_peer.disconnected) _peer.reconnect();
   if (long) {
@@ -158,7 +177,8 @@ function _wire(c) {
     if (data) l.queue = l.queue.then(() => _read(l, data)).catch(e => console.warn('[liaison]', e?.message));
   });
 
-  const hello = () => c.send({ type: 'pubkey', key: _identity.pubKeyB64, nonce: l.nonce });
+  l.temp = Crypto.tempPair(); // clé jetée avec la liaison
+  const hello = async () => { const { pub } = await l.temp; if (c.open) c.send({ type: 'pubkey', key: _identity.pubKeyB64, nonce: l.nonce, temp: pub }); };
   if (c.open) hello(); else c.on('open', hello);
 
   c.on('close', () => _drop(l));
@@ -184,8 +204,12 @@ async function _read(l, data) {
       l.c.close(); return;
     }
     l.pub = data.key; l.theirNonce = data.nonce;
-    l.key = await Crypto.pairKey(_identity, data.key);
-    await _write(l, { t: 'hello', name: _cb.myName() });
+    if (typeof data.temp === 'string') {
+      const mine = await l.temp;
+      l.key = await Crypto.mixedKey(_identity, data.key, mine.priv, data.temp, 'ether-link|' + [mine.pub, data.temp].sort().join('|'));
+      l.mixed = true;
+    } else l.key = await Crypto.pairKey(_identity, data.key); // avant la v1.8
+    await _write(l, { t: 'hello', name: _cb.myName(), temp: true });
     return;
   }
   if (data.type !== 'x' || !l.key || typeof data.d !== 'string') return;
@@ -196,6 +220,7 @@ async function _read(l, data) {
 
   if (!l.ready) {
     if (msg.t !== 'hello') return;
+    if (msg.temp && !l.mixed) { _cb.onAlert('La protection de cette connexion a été affaiblie en route. Connexion coupée : possible interception.'); l.c.close(); return; }
     l.ready = true;
     _dialing.get(l.id)?.resolve();
     await _cb.onLink(l.id, msg.name);
