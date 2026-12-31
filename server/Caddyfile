@@ -1,0 +1,4 @@
+# HTTPS automatique. Aucune directive « log » : Caddy ne garde pas les accès.
+{$DOMAIN} {
+	reverse_proxy signal:9000
+}

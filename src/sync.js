@@ -36,7 +36,50 @@ export function targets() {
 
 // ── Liaison établie ───────────────────────────────────────────────────
 
+// ── Clés temporaires des enveloppes ───────────────────────────────────
+// Une enveloppe attend parfois chez un porteur. Chaque appareil annonce donc une
+// clé renouvelée chaque jour, et détruit l'ancienne après huit jours : une
+// identité volée n'ouvre plus les enveloppes plus vieilles que cela.
+
+const KEY_EVERY = 24 * 3600_000, KEY_KEEP = 8 * 24 * 3600_000;
+
+export async function renewKeys(now = Date.now()) {
+  if (Store.isEphemeral()) return;
+  let list = Store.myKeys();
+  const last = list.at(-1);
+  if (!last || now - last.at >= KEY_EVERY) {
+    const t = await Crypto.tempPair(true);
+    list = [...list, { i: Crypto.randomHex(6), pub: t.pub, jwk: t.jwk, at: now }];
+    // Gardée huit jours après son remplacement, même si l'app est restée fermée longtemps
+    Store.setMyKeys(list.filter((k, n) => n === list.length - 1 || now - list[n + 1].at < KEY_KEEP));
+    for (const id of targets()) if (Peer.isLinked(id)) _sendKey(id).catch(() => {});
+  }
+}
+async function _sendKey(id) {
+  const k = Store.myKeys().at(-1);
+  if (k) await Peer.send(id, { t: 'key', i: k.i, pub: k.pub });
+}
+function _onKey(id, f) {
+  if (/^[0-9a-f]{12}$/.test(f.i) && /^[A-Za-z0-9+/]{87}=$/.test(f.pub)) Store.setKeyOf(id, { i: f.i, pub: f.pub });
+}
+
+// Enveloppe « 2~clé~temporaire~chiffré » ; sans clé connue du destinataire, format d'avant la v1.8
+async function _wrap(to, pub, text, ctx) {
+  const k = Store.keyOf(to);
+  if (!k) return Crypto.encrypt(await Crypto.pairKey(_me, pub), text, ctx);
+  const t = await Crypto.tempPair(), head = `2~${k.i}~${t.pub}`;
+  return head + '~' + await Crypto.encrypt(await Crypto.mixedKey(_me, pub, t.priv, k.pub, 'ether-env'), text, ctx + head);
+}
+async function _unwrap(pub, env, ctx) {
+  if (!env.startsWith('2~')) return Crypto.decrypt(await Crypto.pairKey(_me, pub), env, ctx);
+  const [v, i, temp, d] = env.split('~');
+  const k = Store.myKeys().find(x => x.i === i);
+  if (!k) throw new Error('clé détruite');
+  return Crypto.decrypt(await Crypto.mixedKey(_me, pub, await Crypto.importTemp(k.jwk), temp, 'ether-env'), d, `${ctx}${v}~${i}~${temp}`);
+}
+
 export async function onLink(id, name) {
+  await _sendKey(id);
   _rename(id, _clean(name));
   if (Store.contact(id) && !Store.contact(id).gone) {
     await Peer.send(id, { t: 'contact' });
@@ -54,8 +97,10 @@ export async function onLink(id, name) {
   _cb.onPresence();
 }
 
+const _names = new Map(); // prénoms annoncés, avant même que la personne soit un contact
 function _rename(id, name) {
   if (!name) return;
+  _names.set(id, name);
   if (Store.contact(id)) Store.contact(id).name = name;
   Store.groups().forEach(g => { if (g.members[id]) g.members[id].name = name; });
 }
@@ -68,6 +113,7 @@ export function announceName() {
 export async function onFrame(id, f) {
   switch (f.t) {
     case 'name':    _rename(id, _clean(f.name)); Store.save(); _cb.onPresence(); return;
+    case 'key':     return _onKey(id, f);
     case 'contact':
       if (Store.isRemoved(id)) return Peer.send(id, { t: 'bye' });
       return _ensureContact(id);
@@ -108,13 +154,14 @@ function _onBye(id) {
 function _ensureContact(id) {
   const c = Store.contact(id);
   if (c && !c.gone) return;
-  const known = Store.groups().map(g => g.members[id]?.name).find(Boolean);
+  const known = _names.get(id) || Store.groups().map(g => g.members[id]?.name).find(Boolean);
   Store.addContact(id, { gone: false, ...(c ? {} : { name: known || '' }) });
   _cb.onPresence();
 }
 
 function _newMessage(conv, text, isImage) {
-  const ttl = isImage ? CONFIG.TTL.image : CONFIG.TTL.text;
+  const limit = Store.group(conv)?.ttl || CONFIG.TTL.text;
+  const ttl = isImage ? Math.min(CONFIG.TTL.image, limit) : limit;
   const ts  = Date.now();
   return { id: crypto.randomUUID(), conv, from: _me.id, text, isImage, ts, ttl, expires: ts + ttl, have: [] };
 }
@@ -138,7 +185,7 @@ export async function sendDirect(peerId, text, isImage, burn) {
 }
 
 function _validBody(f) {
-  return MSG_ID.test(f.id) && Number.isFinite(f.ts) && f.ttl > 0 && f.ttl <= CONFIG.TTL.text;
+  return MSG_ID.test(f.id) && Number.isFinite(f.ts) && f.ttl > 0 && f.ttl <= Math.max(...CONFIG.GROUP_TTL);
 }
 function _validText(text, isImage) {
   return typeof text === 'string' && (isImage ? Crypto.isSafeImage(text) : text.length <= 20_000);
@@ -235,7 +282,7 @@ function _announce(g) { // regroupé : une seule annonce par rafale
 }
 
 function _addMember(g, id, pub, name) {
-  if (Object.keys(g.members).length + 1 >= CONFIG.MAX_MEMBERS) return false;
+  if (Object.keys(g.members).length + 1 >= (g.max || CONFIG.MAX_MEMBERS)) return false;
   g.members[id] = { pub, name: _clean(name) };
   _cb.onMembers(g, `${_clean(name) || 'Un membre'} a rejoint le groupe.`);
   return true;
@@ -309,7 +356,7 @@ async function _envelopes(g, m) {
   const env = {};
   for (const id of m.to) {
     const pub = g.members[id]?.pub;
-    if (pub) env[id] = await Crypto.encrypt(await Crypto.pairKey(_me, pub), m.text, _seal(m, id));
+    if (pub) env[id] = await _wrap(id, pub, m.text, _seal(m, id));
   }
   return env;
 }
@@ -322,6 +369,7 @@ async function _sendGroupMsg(g, m, to) {
 
 export async function sendGroup(gid, text, isImage) {
   const g  = Store.group(gid);
+  if (_muted(g, _me.id, Date.now())) throw new Error('seul l\'administrateur écrit dans ce groupe');
   const to = Object.keys(g.members).filter(id => g.members[id].pub).sort();
   if (!to.length) throw new Error('personne n\'a encore rejoint le groupe');
   const m = { ..._newMessage(gid, text, isImage), to };
@@ -344,13 +392,14 @@ async function _onWant(id, f) {
 async function _onGroupMsg(id, f) {
   const g = Store.group(f.gid);
   if (!g?.members[id] || !_validBody(f) || !Array.isArray(f.to) || !f.to.includes(_me.id)) return;
-  if (f.to.length > CONFIG.MAX_MEMBERS || !f.to.every(x => PEER_ID.test(x)) || !PEER_ID.test(f.from)) return;
+  if (_muted(g, f.from, f.ts)) return;
+  if (f.to.length > Math.max(...CONFIG.GROUP_MAX) || !f.to.every(x => PEER_ID.test(x)) || !PEER_ID.test(f.from)) return;
   const author = g.members[f.from];
   if (!author?.pub || Store.message(f.id) || _expiry(f) <= Date.now()) return;
 
   const m = { id: f.id, conv: g.gid, from: f.from, text: null, isImage: f.img === true, ts: f.ts, ttl: f.ttl,
               expires: _expiry(f), to: f.to, have: [] };
-  try { m.text = await Crypto.decrypt(await Crypto.pairKey(_me, author.pub), f.env[_me.id], _seal(m, _me.id)); }
+  try { m.text = await _unwrap(author.pub, f.env[_me.id], _seal(m, _me.id)); }
   catch { return; } // enveloppe abîmée ou falsifiée par le porteur
   if (!_validText(m.text, m.isImage) || Store.message(f.id)) return;
 
@@ -392,7 +441,7 @@ export async function sharePast(gid, id) {
 async function _onPast(id, f) {
   const g = Store.group(f.gid);
   if (!g?.members[id] || !_validBody(f) || !_validText(f.text, f.img === true)) return;
-  if (!PEER_ID.test(f.from)) return;
+  if (!PEER_ID.test(f.from) || _muted(g, f.from, f.ts)) return;
   if (!Store.message(f.id) && _expiry(f) > Date.now()) {
     const m = { id: f.id, conv: g.gid, from: f.from, text: f.text, isImage: f.img === true, ts: f.ts, ttl: f.ttl,
                 expires: _expiry(f), to: [], have: [], via: id };
@@ -421,6 +470,24 @@ function _onPastOk(id, f) {
 
 export const isAdmin   = g => g.admin === _me.id;
 export const canInvite = g => !g.pending && (!g.admin || isAdmin(g));
+
+// Groupe d'annonces : `quiet` est l'heure d'activation, les messages d'avant restent valables
+const _muted = (g, from, ts) => !!g.quiet && from !== g.admin && ts >= g.quiet;
+export const canWrite = g => !_muted(g, _me.id, Date.now());
+
+const _settings = o => ({
+  ttl:   CONFIG.GROUP_TTL.includes(o.ttl) ? o.ttl : undefined,
+  max:   CONFIG.GROUP_MAX.includes(o.max) ? o.max : undefined,
+  quiet: Number.isFinite(o.quiet) && o.quiet > 0 ? o.quiet : undefined,
+});
+
+/** Réglages du groupe, publiés avec la liste des membres. Valables pour les prochains messages. */
+export async function setSettings(gid, patch) {
+  const g = Store.group(gid);
+  if (!g || !isAdmin(g)) return;
+  Object.assign(g, _settings({ ...g, ...patch }));
+  await _publish(g);
+}
 
 const _rosterCtx = (gid, admin, to, v) => JSON.stringify(['roster', gid, admin, to, v]);
 
@@ -451,7 +518,7 @@ async function _publish(g) {
   const to = { ...g.removed };
   for (const [id, m] of Object.entries(g.members)) if (m.pub) { members[id] = { pub: m.pub, name: m.name }; to[id] = m.pub; }
   g.rk ||= Crypto.randomHex(16);
-  const text = id => JSON.stringify({ name: g.name, members, ...(members[id] ? { radio: g.rk } : {}) });
+  const text = id => JSON.stringify({ name: g.name, members, ..._settings(g), ...(members[id] ? { radio: g.rk } : {}) });
   const env  = {};
   for (const [id, pub] of Object.entries(to)) {
     env[id] = await Crypto.encrypt(await Crypto.pairKey(_me, pub), text(id), _rosterCtx(g.gid, _me.id, id, v));
@@ -479,16 +546,17 @@ async function _onRoster(id, f) {
   if (!list.members?.[_me.id]) { Store.removeConv(g.gid); _cb.onRemoved(g); return; }
 
   const next = {};
-  for (const [mid, m] of _entries(list.members).slice(0, CONFIG.MAX_MEMBERS)) {
+  for (const [mid, m] of _entries(list.members).slice(0, Math.max(...CONFIG.GROUP_MAX))) {
     if (mid === _me.id || !PEER_ID.test(mid)) continue;
     let ok = false;
     try { ok = (await Crypto.pubToId(m.pub)) === mid; } catch {}
     if (ok) next[mid] = { pub: m.pub, name: g.members[mid]?.name || _clean(m.name) };
   }
-  const before = g.members, wasPending = g.pending, hadAdmin = g.admin;
+  const before = g.members, wasPending = g.pending, hadAdmin = g.admin, wasQuiet = g.quiet, oldTtl = g.ttl;
   const env = {};
   for (const [mid, e] of _entries(f.env)) if (PEER_ID.test(mid) && typeof e === 'string') env[mid] = e;
   Object.assign(g, { admin: f.admin, members: next, left: {}, roster: { v: f.v, env } });
+  Object.assign(g, _settings(list));
   g.rk = /^[0-9a-f]{32}$/.test(list.radio) ? list.radio : null;
   if (_clean(list.name)) g.name = _clean(list.name);
   delete g.pending; delete g.code;
@@ -498,6 +566,8 @@ async function _onRoster(id, f) {
   if (!wasPending) {
     for (const mid of Object.keys(next)) if (!before[mid]) say.push(`${next[mid].name || 'Un membre'} a rejoint le groupe.`);
     for (const mid of Object.keys(before)) if (!next[mid]) say.push(`${before[mid].name || 'Un membre'} ne fait plus partie du groupe.`);
+    if (!!g.quiet !== !!wasQuiet) say.push(g.quiet ? 'Groupe d\'annonces : seul l\'administrateur peut écrire.' : 'Tout le monde peut de nouveau écrire.');
+    if (g.ttl !== oldTtl) say.push('L\'administrateur a changé la durée des prochains messages.');
     if (!hadAdmin) say.push(`${next[f.admin]?.name || 'Un membre'} est l'administrateur du groupe.`);
   }
   _cb.onMembers(g, null);
@@ -523,7 +593,8 @@ export async function ensureRadioKeys() {
 
 /** Message arrivé par un chemin de secours, signature déjà vérifiée. Vrai s'il est (ou était) bien reçu. */
 export function radioMessage(g, p) {
-  const f = { id: p.id, ts: p.ts, ttl: CONFIG.TTL.text };
+  const f = { id: p.id, ts: p.ts, ttl: g.ttl || CONFIG.TTL.text };
+  if (_muted(g, p.from, p.ts)) return false;
   if (!_validBody(f) || !_validText(p.text, false) || _expiry(f) <= Date.now()) return false;
   const known = Store.message(p.id);
   if (known) return known.conv === g.gid && known.from === p.from;

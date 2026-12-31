@@ -1,0 +1,44 @@
+# Journaux désactivés partout (driver « none ») : rien sur qui parle à qui.
+services:
+  signal:
+    build: .
+    restart: unless-stopped
+    environment:
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:?}
+      TURN_SECRET: ${TURN_SECRET:?}
+      TURN_URLS: ${TURN_URLS:?}
+      BEHIND_PROXY: "1"
+    logging: { driver: none }
+  web:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment: { DOMAIN: "${DOMAIN:?}" }
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
+    logging: { driver: none }
+  relais:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - -n
+      - --listening-port=3478
+      - --external-ip=${PUBLIC_IP:?}
+      - --realm=${DOMAIN:?}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?}
+      - --min-port=49152
+      - --max-port=49999
+      - --user-quota=30
+      - --total-quota=600
+      - --no-cli
+      - --no-multicast-peers
+      - --log-file=/dev/null
+      # Le relais ne doit pas servir à atteindre le réseau interne du serveur
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+    logging: { driver: none }
+volumes: { caddy: {} }

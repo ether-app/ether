@@ -209,14 +209,12 @@ export async function requestNotifPermission() {
   } catch { /* Safari web ignore */ }
 }
 
-export function notifyMessage(who, text, isImage) {
+export function notifyMessage() {
   try {
     if (typeof Notification === 'undefined') return;
     if (document.hidden && Notification.permission === 'granted') {
-      new Notification('ÉTHER · ' + who, {
-        body: isImage ? '📷 Photo reçue' : text.slice(0, 80),
-        silent: false,
-      });
+      // Ni prénom ni contenu : le téléphone garde l'historique des notifications
+      new Notification('ÉTHER', { body: 'Nouveau message', silent: false });
     }
   } catch { /* ignore */ }
 }

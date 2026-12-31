@@ -8,17 +8,20 @@
 const KEY = 'ether_state';
 const MAX_PER_CONV = 500;
 
-const EMPTY = () => ({ name: '', contacts: {}, groups: {}, msgs: [], unread: {}, removed: {} });
+const EMPTY = () => ({ name: '', contacts: {}, groups: {}, msgs: [], unread: {}, removed: {}, myKeys: [], keys: {} });
 
 let _s = EMPTY();
 let _ephemeral = false;
+let _vault = null; // écriture dans le coffre, si un code est choisi
 
-export function init(ephemeral) {
+export function init(ephemeral, vault = null, state = null) {
   _ephemeral = ephemeral;
+  _vault = vault;
   _s = EMPTY();
   try {
     localStorage.removeItem('ether_messages'); // format ≤ 1.4 : conversations mélangées
     if (ephemeral) localStorage.removeItem(KEY);
+    else if (vault) _s = { ..._s, ...JSON.parse(state) };
     else _s = { ..._s, ...JSON.parse(localStorage.getItem(KEY) || '{}') };
   } catch { /* stockage indisponible ou abîmé : on repart de zéro */ }
   purge();
@@ -26,17 +29,25 @@ export function init(ephemeral) {
 
 export const isEphemeral = () => _ephemeral;
 
-export function save() {
-  if (_ephemeral) return;
+/** Passe du stockage en clair au coffre (`write`), ou l'inverse (null). */
+export function setVault(write) {
+  _vault = write;
+  if (write) localStorage.removeItem(KEY); else save();
+}
+
+/** État à enregistrer, en texte. */
+export function snapshot(noPhotos = false) {
   // Jamais écrits : les messages à lecture unique, et les copies chiffrées de
   // photos destinées aux autres membres (trop lourdes pour localStorage).
   const light = _s.msgs.filter(m => !m.burn).map(m => (m.isImage && m.env ? { ...m, env: undefined } : m));
-  try {
-    localStorage.setItem(KEY, JSON.stringify({ ..._s, msgs: light }));
-  } catch {
-    // Quota dépassé : les photos restent en mémoire, le reste est sauvegardé
-    try { localStorage.setItem(KEY, JSON.stringify({ ..._s, msgs: light.filter(m => !m.isImage) })); } catch {}
-  }
+  return JSON.stringify({ ..._s, msgs: noPhotos ? light.filter(m => !m.isImage) : light });
+}
+
+export function save() {
+  if (_ephemeral) return;
+  if (_vault) { _vault(snapshot); return; }
+  try { localStorage.setItem(KEY, snapshot()); }
+  catch { try { localStorage.setItem(KEY, snapshot(true)); } catch {} } // quota dépassé : les photos restent en mémoire
 }
 
 export function purge() {
@@ -85,6 +96,12 @@ export function addMessage(m) {
   save();
 }
 export function removeMessage(id) { _s.msgs = _s.msgs.filter(m => m.id !== id); save(); }
+
+// ── Clés temporaires ──────────────────────────────────────────────────
+export const myKeys = () => _s.myKeys;
+export function setMyKeys(list) { _s.myKeys = list; save(); }
+export const keyOf = id => _s.keys[id];
+export function setKeyOf(id, k) { _s.keys[id] = k; save(); }
 
 // ── Non lus ───────────────────────────────────────────────────────────
 export const unread = conv => _s.unread[conv] || 0;

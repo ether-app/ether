@@ -49,7 +49,7 @@ export async function pubToId(b64) {
     .map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function loadOrGenerate({ ephemeral = false } = {}) {
+export async function loadOrGenerate({ ephemeral = false, stored = null } = {}) {
   if (ephemeral) {
     // Mode sans trace : clé jamais écrite sur l'appareil, nouvelle identité à chaque ouverture
     localStorage.removeItem(STORE_PUB);
@@ -61,8 +61,8 @@ export async function loadOrGenerate({ ephemeral = false } = {}) {
     return { privateKey: pair.privateKey, publicKey: pair.publicKey, pubKeyB64, id: await pubToId(pubKeyB64) };
   }
 
-  const storedPub  = localStorage.getItem(STORE_PUB);
-  const storedPriv = localStorage.getItem(STORE_PRIV);
+  const storedPub  = stored ? stored.pub  : localStorage.getItem(STORE_PUB);
+  const storedPriv = stored ? stored.priv : localStorage.getItem(STORE_PRIV);
 
   if (storedPub && storedPriv) {
     try {
@@ -70,7 +70,7 @@ export async function loadOrGenerate({ ephemeral = false } = {}) {
       const publicKey  = await importPub(storedPub);
       const id         = await pubToId(storedPub);
       return { privateKey, publicKey, pubKeyB64: storedPub, id };
-    } catch { /* régénérer */ }
+    } catch (e) { if (stored) throw e; /* sinon : régénérer */ }
   }
 
   const pair      = await generateKeypair();
@@ -82,6 +82,13 @@ export async function loadOrGenerate({ ephemeral = false } = {}) {
   localStorage.setItem(STORE_PRIV, JSON.stringify(privJwk));
 
   return { privateKey: pair.privateKey, publicKey: pair.publicKey, pubKeyB64, id };
+}
+
+/** Clés enregistrées en clair (sans coffre). */
+export const storedKeys = () => ({ pub: localStorage.getItem(STORE_PUB), priv: localStorage.getItem(STORE_PRIV) });
+export function setStoredKeys(k) {
+  if (k) { localStorage.setItem(STORE_PUB, k.pub); localStorage.setItem(STORE_PRIV, k.priv); }
+  else   { localStorage.removeItem(STORE_PUB); localStorage.removeItem(STORE_PRIV); }
 }
 
 // Code de sécurité : empreinte des DEUX clés publiques, identique des deux côtés.
@@ -122,6 +129,25 @@ export function pairKey(identity, theirPubB64) {
     _pairKeys.set(theirPubB64, p);
   }
   return _pairKeys.get(theirPubB64);
+}
+
+// ── Clés temporaires ──────────────────────────────────────────────────
+// La clé d'identité prouve QUI parle ; une clé temporaire, détruite ensuite,
+// empêche de relire les anciens échanges si l'identité est volée plus tard.
+
+const _dh = async (priv, pubB64) => new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: await importPub(pubB64) }, priv, 256));
+
+export async function tempPair(extractable = false) {
+  const p = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, extractable, ['deriveBits']);
+  return { priv: p.privateKey, pub: await exportPub(p.publicKey), jwk: extractable ? await exportPriv(p.privateKey) : null };
+}
+export const importTemp = jwk => crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+
+/** Clé AES tirée de l'identité ET d'une paire temporaire. */
+export async function mixedKey(identity, theirPub, tempPriv, theirTemp, info) {
+  const a = await _dh(identity.privateKey, theirPub), b = await _dh(tempPriv, theirTemp);
+  const both = new Uint8Array(64); both.set(a); both.set(b, 32);
+  return crypto.subtle.importKey('raw', await hkdf(both, info, 256), 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 
 export async function hkdf(secret, info, bits) {

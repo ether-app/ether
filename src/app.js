@@ -5,6 +5,7 @@
 import CONFIG      from './config.js';
 import * as Crypto from './crypto.js';
 import * as Store  from './store.js';
+import * as Vault  from './vault.js';
 import * as Peer   from './peer.js';
 import * as Sync   from './sync.js';
 import * as UI     from './ui.js';
@@ -48,8 +49,12 @@ function _noTrace() { try { return localStorage.getItem(NOTRACE_KEY) === '1'; } 
 async function main() {
   _readHash();
   const noTrace = _noTrace();
-  Store.init(noTrace);
-  _identity = await Crypto.loadOrGenerate({ ephemeral: noTrace });
+  const box = Vault.exists() ? await _unlock() : null;
+  Store.init(noTrace, box && Vault.write, box?.state);
+  _identity = await Crypto.loadOrGenerate({ ephemeral: noTrace, stored: box?.keys });
+  await Sync.renewKeys();
+  setInterval(() => Sync.renewKeys().catch(() => {}), 3600_000);
+  $('btn-code').hidden = noTrace;
   $('chk-notrace').checked = noTrace;
   $('btn-go-group').hidden = noTrace;
   UI.initIdentity(_identity.id, _inviteLink());
@@ -69,7 +74,7 @@ async function main() {
   });
 
   UI.setBurnHandler(m => Sync.burned(m));
-  _wireHome(); _wireProfile(); _wireConnect(); _wireGroup(); _wireChat(); _wireQuick(); _wireVeil();
+  _wireHome(); _wireProfile(); _wireCode(); _wireConnect(); _wireGroup(); _wireChat(); _wireQuick(); _wireVeil();
 
   Peer.init(_identity, {
     myName:   Store.name,
@@ -91,6 +96,75 @@ async function main() {
   UI.requestNotifPermission();
   if (CONFIG.RADIO) _startRadio().catch(e => console.warn('[radio]', e?.message));
   _start();
+}
+
+// ── Code d'ouverture (facultatif) ─────────────────────────────────────
+
+const LOCK_AFTER = 5 * 60_000;
+
+/** Attend le bon code, puis rend le contenu du coffre. */
+function _unlock() {
+  UI.showScreen('screen-lock');
+  $('lock-input').focus();
+  $('btn-forgot').onclick = () => {
+    if (!confirm('Effacer toutes tes conversations et ton identité sur cet appareil ? Il n\'y a aucun autre moyen d\'entrer sans le code.')) return;
+    _eraseAll();
+    location.reload();
+  };
+  return new Promise(done => {
+    let busy = false;
+    const go = async () => {
+      if (busy || !$('lock-input').value) return;
+      busy = true; $('lock-status').textContent = 'Ouverture…';
+      try {
+        const box = await Vault.open($('lock-input').value);
+        $('lock-status').textContent = box ? '' : 'Code incorrect.';
+        if (box) done(box);
+      } catch { $('lock-status').textContent = 'Stockage illisible sur cet appareil.'; }
+      $('lock-input').value = '';
+      busy = false;
+    };
+    $('btn-unlock').onclick = go;
+    $('lock-input').onkeydown = e => { if (e.key === 'Enter') go(); };
+  });
+}
+
+// Uniquement les données d'ÉTHER : l'origine peut être partagée avec d'autres pages
+const _eraseAll = () => Object.keys(localStorage).filter(k => k.startsWith('ether_')).forEach(k => localStorage.removeItem(k));
+
+function _wireCode() {
+  const label = () => { $('btn-code').textContent = Vault.isOpen() ? 'Retirer le code d\'ouverture' : 'Protéger par un code'; };
+  label();
+  $('btn-code').addEventListener('click', async () => {
+    if (!Vault.isOpen()) { $('code-status').textContent = ''; UI.showScreen('screen-code'); $('code-a').focus(); return; }
+    if (!confirm('Retirer le code ? Tes conversations ne seront plus chiffrées sur cet appareil.')) return;
+    Crypto.setStoredKeys(await Vault.remove());
+    Store.setVault(null);
+    label();
+  });
+  let busy = false;
+  $('btn-code-ok').addEventListener('click', async () => {
+    const a = $('code-a').value, say = t => { $('code-status').textContent = t; };
+    if (busy) return;
+    if (a.length < Vault.MIN) return say(`Au moins ${Vault.MIN} caractères.`);
+    if (a !== $('code-b').value) return say('Les deux codes sont différents.');
+    busy = true; say('Chiffrement…');
+    try {
+      await Vault.create(a, Crypto.storedKeys(), Store.snapshot);
+      Crypto.setStoredKeys(null);
+      Store.setVault(Vault.write);
+      Store.save(); // ce qui est arrivé pendant le chiffrement
+      $('code-a').value = $('code-b').value = '';
+      label(); UI.showScreen('screen-profile');
+    } catch { say('Impossible d\'enregistrer sur cet appareil.'); }
+    busy = false;
+  });
+  // Reverrouillage au retour après cinq minutes d'absence
+  let since = 0;
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden) { since = Date.now(); return; }
+    if (since && Vault.isOpen() && Date.now() - since > LOCK_AFTER) { await Vault.write(Store.snapshot); location.reload(); }
+  });
 }
 
 /** Prénom d'abord, puis invitation en attente, sinon accueil. */
@@ -149,6 +223,9 @@ function _refresh() {
   if (_open) {
     UI.setChatName(_title(_open));
     UI.setPresence(_people(_open).map(id => ({ name: _nameOf(id), on: Peer.isLinked(id) })));
+    const g = Store.group(_open), mute = !!g && !Sync.canWrite(g);
+    $('msg-input').disabled = mute;
+    $('msg-input').placeholder = mute ? `Seul ${_nameOf(g.admin)} peut écrire ici` : 'Message...';
     _refreshSafety();
     _refreshPast();
     _refreshMembers();
@@ -177,13 +254,17 @@ function _onMessage(m) {
   if (_open === m.conv) UI.renderMessage(_view(m));
   if (_open !== m.conv || document.hidden) Store.setUnread(m.conv, Store.unread(m.conv) + 1);
   if (!_open) _refresh();
-  UI.notifyMessage(_title(m.conv), m.burn ? '🔥 Message à lecture unique' : m.text, m.isImage && !m.burn);
+  UI.notifyMessage();
 }
 
 function _refreshMembers() {
   const g = Store.group(_open);
   if (!g) return;
   const me = Sync.isAdmin(g);
+  $('group-settings').hidden = !(me && CONFIG.OFFERS);
+  $('set-ttl').value     = g.ttl || CONFIG.TTL.text;
+  $('set-max').value     = g.max || CONFIG.MAX_MEMBERS;
+  $('set-quiet').checked = !!g.quiet;
   const role = id => (g.admin === id ? 'Administrateur · ' : '');
   UI.renderMembers({
     list: [
@@ -276,8 +357,7 @@ function _wireProfile() {
         && !confirm('Effacer toutes tes conversations et ton identité sur cet appareil ?')) { e.target.checked = false; return; }
     try {
       if (e.target.checked) {
-        // Uniquement les données d'ÉTHER : l'origine peut être partagée avec d'autres pages
-        Object.keys(localStorage).filter(k => k.startsWith('ether_')).forEach(k => localStorage.removeItem(k));
+        _eraseAll();
         localStorage.setItem(NOTRACE_KEY, '1');
       } else localStorage.removeItem(NOTRACE_KEY);
     } catch {}
@@ -318,6 +398,10 @@ function _wireGroup() {
     await Sync.claimAdmin(_open);
     _refresh();
   });
+  const set = patch => Sync.setSettings(_open, patch).then(_refresh);
+  $('set-ttl').addEventListener('change',   e => set({ ttl: Number(e.target.value) }));
+  $('set-max').addEventListener('change',   e => set({ max: Number(e.target.value) }));
+  $('set-quiet').addEventListener('change', e => set({ quiet: e.target.checked ? Date.now() : 0 }));
   $('btn-group-share').addEventListener('click', () => _share($('btn-group-share'), 'Rejoins notre groupe sur ÉTHER :', _groupLink(inviting)));
   $('btn-group-open-chat').addEventListener('click', () => _openConv(inviting));
 }
