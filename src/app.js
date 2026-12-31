@@ -89,7 +89,7 @@ async function main() {
     onAlert:  text => { UI.alertToast(text); if (_open) UI.sysMsg('⚠ ' + text); },
   }, Sync.targets);
 
-  setInterval(() => { Store.purge(); if (!_open) _refresh(); }, 30_000);
+  setInterval(() => { Store.purge(); if (_open) _refreshPins(); else _refresh(); }, 30_000);
   window.addEventListener('hashchange', () => { _readHash(); _start(); });
 
   // Pas d'attente : tant que la demande reste sans réponse, rien ne serait affiché
@@ -227,6 +227,7 @@ function _refresh() {
     $('msg-input').disabled = mute;
     $('msg-input').placeholder = mute ? `Seul ${_nameOf(g.admin)} peut écrire ici` : 'Message...';
     _refreshSafety();
+    _refreshPins();
     _refreshPast();
     _refreshMembers();
     return;
@@ -282,6 +283,18 @@ function _refreshMembers() {
     await Sync.removeMember(g.gid, m.id);
     _refresh();
   });
+}
+
+function _refreshPins() {
+  const g = Store.group(_open), day = t => new Date(t).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+  UI.setPins(g ? Sync.pins(g).map(p => ({ id: g.gid + p.from, text: p.text, mine: p.from === _identity.id,
+    sub: `Épinglé par ${p.from === _identity.id ? 'toi' : _nameOf(p.from)} · jusqu'au ${day(p.exp)}` })) : [],
+  () => _pin(''));
+}
+function _pin(text) {
+  const mine = text && Sync.pins(Store.group(_open)).some(p => p.from === _identity.id);
+  if (mine && !confirm('Remplacer ce que tu as déjà épinglé ?')) return;
+  Sync.setPin(_open, text).catch(e => UI.sysMsg('⚠ ' + e.message));
 }
 
 // Membre en ligne à qui il manque les messages d'avant son arrivée
@@ -437,6 +450,7 @@ function _wireChat() {
   });
   $('btn-safety-toggle').addEventListener('click', UI.toggleSafetyDetail);
 
+  UI.setPinHandler(_pin);
   $('btn-past-yes').addEventListener('click', _sharePast);
   $('btn-past-no').addEventListener('click', () => { _pastRefused.add(_open + _pastTarget); _refreshPast(); });
 

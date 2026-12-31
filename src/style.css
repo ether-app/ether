@@ -197,6 +197,20 @@ html, body { height: 100%; background: var(--bg); color: var(--text);
 
 #veil { position: fixed; inset: 0; z-index: 500; background: var(--bg); display: flex; align-items: center; justify-content: center; }
 
+/* ── Épingles ────────────────────────────────────────────────────── */
+.pin-bar { position: absolute; top: 60px; left: 0; right: 0; z-index: 5; background: var(--bg2); border-bottom: 1px solid var(--border);
+  max-height: 50%; overflow-y: auto; }
+.pin + .pin { border-top: 1px solid var(--border); }
+.pin-head { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px; padding: 0 14px; background: none; border: none;
+  color: var(--text); font: 600 13px var(--font); text-align: left; cursor: pointer; }
+.pin-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pin-head::after { content: '▾'; color: var(--dim); }
+.pin.open .pin-head::after { content: '▴'; }
+.pin-body { padding: 0 14px 12px; font-size: 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pin-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--dim); }
+.pin-btn { display: block; margin-top: 8px; background: none; border: 1px solid var(--border); border-radius: 8px; min-height: 36px; padding: 0 12px;
+  color: var(--text); font: 600 13px var(--font); cursor: pointer; }
+
 /* ── Transmettre les messages précédents ─────────────────────────── */
 .past-bar { position: absolute; top: 60px; left: 0; right: 0; z-index: 5; display: flex; align-items: center; gap: 8px;
   padding: 10px 12px; background: var(--bg2); border-bottom: 1px solid var(--border); font-size: 13px; line-height: 1.35; }

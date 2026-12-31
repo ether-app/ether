@@ -17,6 +17,7 @@ const CONFIG = {
     image:      60 * 60 * 1000,  // 1h
   },
 
+  PIN_TTL: 7 * 24 * 3600_000, // un texte épinglé en tête de groupe reste sept jours
   MAX_MEMBERS: 10,
 
   // Réglages de groupe choisis par l'administrateur (durée, taille, annonces).
@@ -32,7 +33,7 @@ const CONFIG = {
   // tant qu'ils n'ont pas été essayés avec de vrais boîtiers. Voir docs/CHEMINS.md
   RADIO: false,
 
-  VERSION: '1.8.0',
+  VERSION: '1.9.0',
 };
 
 export default CONFIG;

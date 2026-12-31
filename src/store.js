@@ -53,7 +53,12 @@ export function save() {
 export function purge() {
   const now  = Date.now();
   const live = _s.msgs.filter(m => m.expires > now);
-  if (live.length !== _s.msgs.length) { _s.msgs = live; save(); }
+  let changed = live.length !== _s.msgs.length;
+  _s.msgs = live;
+  for (const g of Object.values(_s.groups)) for (const [id, p] of Object.entries(g.pins || {})) {
+    if (p.exp <= now) { delete g.pins[id]; changed = true; }
+  }
+  if (changed) save();
 }
 
 // ── Profil ────────────────────────────────────────────────────────────
