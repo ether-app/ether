@@ -75,6 +75,7 @@ Penser à incrémenter `VERSION` dans `sw.js` (et `config.js`) pour forcer la mi
 | Clés temporaires (v1.8) | Chaque liaison ajoute une clé jetable ; les enveloppes portées utilisent une clé renouvelée chaque jour, détruite après huit jours. Format maison, **à faire relire par un spécialiste**. Sans clé connue du destinataire (v1.7, ou jamais croisé), retour à la clé d'identité |
 | Anti-interception | ID = empreinte de la clé (vérifié automatiquement) + code de sécurité comparé de vive voix |
 | Stockage | Aucun serveur ; localStorage avec purge TTL, ou mémoire seule (sans trace). Code d'ouverture facultatif (v1.8) : tout est chiffré, PBKDF2 600 000 tours |
+| Épingles (v1.9) | Un texte par membre en tête de groupe, sept jours. Chiffré pour chaque membre comme un message, porté aux absents, modifiable par son seul auteur |
 | Notifications | « Nouveau message », sans prénom ni contenu |
 | Images | Seules les images incluses dans le message (`data:image/...`) sont affichées |
 

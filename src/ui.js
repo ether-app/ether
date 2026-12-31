@@ -246,10 +246,53 @@ export function setPastBar(offer) {
 
 // La liste des messages commence sous le bandeau affiché
 function _fitMessages() {
-  const past = document.getElementById('past-bar');
+  const past = document.getElementById('past-bar'), pin = document.getElementById('pin-bar');
+  const h = pin.hidden ? 0 : pin.offsetHeight; // les épingles d'abord, l'autre bandeau dessous
+  past.style.top = h ? (60 + h) + 'px' : '';
   const bar  = past.hidden ? document.getElementById('safety-bar') : past;
   const box = document.getElementById('messages');
-  box.style.top = bar.hidden ? '' : (60 + bar.offsetHeight) + 'px';
+  const top = h + (bar.hidden ? 0 : bar.offsetHeight), low = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.style.top = top ? (60 + top) + 'px' : '';
+  if (low) box.scrollTop = box.scrollHeight;
+}
+addEventListener('resize', _fitMessages);
+
+let _pinKey = '';
+/** list : [{ id, text, sub, mine }] ; la première ligne sert de titre. */
+export function setPins(list, onRemove) {
+  const key = JSON.stringify(list), bar = document.getElementById('pin-bar');
+  if (key === _pinKey) return; // rien de neuf : ne pas refermer ce qui est ouvert
+  const open = new Set([...bar.querySelectorAll('.pin.open')].map(e => e.dataset.id));
+  _pinKey = key; bar.innerHTML = ''; bar.hidden = !list.length;
+  for (const p of list) {
+    const [title, ...rest] = p.text.trim().split('\n');
+    const el = _el('div', 'pin'), head = _el('button', 'pin-head'), body = _el('div', 'pin-body', rest.join('\n').trim() || title);
+    el.dataset.id = p.id;
+    head.appendChild(_el('span', 'pin-title', '📌 ' + title));
+    const foot = _el('div', 'pin-foot'); foot.appendChild(_el('span', '', p.sub)); body.appendChild(foot);
+    if (p.mine) { const b = _el('button', 'chat-btn', 'Retirer'); b.addEventListener('click', onRemove); foot.appendChild(b); }
+    const show = on => { el.classList.toggle('open', on); body.hidden = !on; head.setAttribute('aria-expanded', String(on)); };
+    head.addEventListener('click', () => { show(body.hidden); _fitMessages(); });
+    show(open.has(p.id));
+    el.append(head, body); bar.appendChild(el);
+  }
+  _fitMessages();
+}
+
+let _onPinMsg = null;
+export function setPinHandler(fn) { _onPinMsg = fn; }
+// Toucher un message texte d'un groupe propose de l'épingler
+function _offerPin(el, msg) {
+  el.addEventListener('click', e => {
+    if (e.target.closest('a, button') || String(getSelection())) return;
+    const had = el.querySelector('.pin-btn');
+    document.querySelectorAll('.pin-btn').forEach(b => b.remove());
+    if (had) return;
+    const b = _el('button', 'pin-btn', '📌 Épingler en haut');
+    b.addEventListener('click', () => { b.remove(); _onPinMsg?.(msg.text); });
+    el.appendChild(b);
+    b.scrollIntoView({ block: 'nearest' });
+  });
 }
 
 export function alertToast(text) { _toast(text, 'toast', 6000); }
@@ -355,6 +398,7 @@ function _appendMsg(msg, scroll) {
 
   if (scroll && !later) box.scrollTop = box.scrollHeight;
   if (msg.burn) _setupBurn(el, msg);
+  if (msg.to && !msg.isImage) _offerPin(el, msg);
   _tickTTL(el, msg);
 }
 

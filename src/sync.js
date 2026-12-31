@@ -130,6 +130,7 @@ export async function onFrame(id, f) {
     case 'past-ok': return _onPastOk(id, f);
     case 'radio':   return _cb.onRadio?.(id, f);
     case 'leave':   return _onLeave(id, f);
+    case 'pin':     return _onPin(id, f);
   }
 }
 
@@ -254,7 +255,7 @@ function _onLeave(id, f) {
   const g = Store.group(f.gid);
   if (!g?.members[id]) return;
   const name = g.members[id].name;
-  delete g.members[id]; g.left[id] = 1; Store.save();
+  delete g.members[id]; delete g.pins?.[id]; g.left[id] = 1; Store.save();
   if (isAdmin(g)) { g.rk = null; _publish(g).catch(() => {}); }
   _cb.onMembers(g, `${name || 'Un membre'} a quitté le groupe.`);
 }
@@ -268,6 +269,7 @@ function _sendSync(g, to) {
   }
   return Peer.send(to, { t: 'sync', gid: g.gid, name: g.pending ? null : g.name, members, have,
                          ids: Store.messages(g.gid).map(m => m.id),
+                         pins: Object.fromEntries(Object.entries(g.pins || {}).map(([a, p]) => [a, p.v])),
                          rv: g.roster?.v || 0, code: g.pending ? g.code : undefined });
 }
 
@@ -345,6 +347,10 @@ async function _onSync(id, f) {
   }
   if (offer) { Store.save(); _cb.onMembers(g, null); }
   if (want.length) await Peer.send(id, { t: 'want', gid: g.gid, ids: want });
+  // Épingles plus récentes que les siennes (champ absent avant la v1.9 : il ne les connaît pas)
+  if (f.pins && typeof f.pins === 'object') for (const [a, p] of Object.entries(g.pins || {})) {
+    if (a !== id && p.v > (Number(f.pins[a]) || 0)) await _sendPin(g, a, id);
+  }
   if (changed) { Store.save(); _announce(g); }
 }
 
@@ -409,6 +415,56 @@ async function _onGroupMsg(id, f) {
   Store.addMessage(m);
   _cb.onMessage(m);
   _announce(g); // accuse réception, et propose le message aux autres
+}
+
+// ── Épingles ──────────────────────────────────────────────────────────
+// Chaque membre peut garder UN texte affiché en tête du groupe. Lui seul peut le
+// remplacer ou le retirer. Comme un message, l'épingle est chiffrée pour chacun et
+// portée par les autres aux absents ; la version la plus récente l'emporte.
+// Une épingle retirée laisse un texte vide jusqu'à sa date de fin, pour que
+// personne ne remette l'ancienne.
+
+const PIN_MAX = 8000;
+const _pinSeal = (g, from, to, p) => JSON.stringify(['pin', g.gid, from, to, p.v, p.exp]);
+
+/** Épingles à afficher, la plus récente d'abord. */
+export const pins = g => Object.entries(g.pins || {}).filter(([, p]) => p.text && p.exp > Date.now())
+  .map(([from, p]) => ({ from, text: p.text, exp: p.exp, v: p.v })).sort((a, b) => b.v - a.v);
+
+/** Épingle un texte, ou retire le sien (texte vide). */
+export async function setPin(gid, text) {
+  const g = Store.group(gid);
+  if (!g || !canWrite(g)) throw new Error('seul l\'administrateur écrit dans ce groupe');
+  g.pins ||= {};
+  g.pins[_me.id] = { v: Math.max(Date.now(), (g.pins[_me.id]?.v || 0) + 1), exp: Date.now() + CONFIG.PIN_TTL, text: text.slice(0, PIN_MAX) };
+  Store.save(); _cb.onMembers(g, null);
+  for (const id of Object.keys(g.members)) if (Peer.isLinked(id)) _sendPin(g, _me.id, id).catch(() => {});
+}
+
+async function _sendPin(g, from, to) {
+  const p = g.pins[from];
+  let env = p.env;
+  if (from === _me.id) {
+    env = {};
+    for (const [id, m] of Object.entries(g.members)) if (m.pub) env[id] = await _wrap(id, m.pub, p.text, _pinSeal(g, from, id, p));
+  }
+  if (env?.[to]) await Peer.send(to, { t: 'pin', gid: g.gid, from, v: p.v, exp: p.exp, env });
+}
+
+async function _onPin(id, f) {
+  const g = GROUP_ID.test(f.gid) && Store.group(f.gid);
+  const now = Date.now(), newer = () => f.v > (g.pins?.[f.from]?.v || 0);
+  if (!g?.members[id] || f.from === _me.id || !g.members[f.from]?.pub) return;
+  if (!Number.isSafeInteger(f.v) || !Number.isFinite(f.exp) || f.exp <= now || f.exp > now + CONFIG.PIN_TTL + 3600_000) return;
+  if (_muted(g, f.from, f.v) || !newer()) return;
+  const p = { v: f.v, exp: f.exp, env: {} };
+  try { p.text = await _unwrap(g.members[f.from].pub, f.env[_me.id], _pinSeal(g, f.from, _me.id, p)); }
+  catch { return; } // abîmée, ou pas écrite par `from`
+  if (p.text.length > PIN_MAX || !newer() || !g.members[f.from]) return;
+  for (const [x, e] of _entries(f.env)) if (PEER_ID.test(x) && x !== _me.id && typeof e === 'string') p.env[x] = e;
+  (g.pins ||= {})[f.from] = p;
+  Store.save(); _cb.onMembers(g, null);
+  for (const x of Object.keys(g.members)) if (x !== id && x !== f.from && Peer.isLinked(x)) _sendPin(g, f.from, x).catch(() => {});
 }
 
 // ── Transmettre les messages d'avant l'arrivée d'un membre ────────────
@@ -504,7 +560,7 @@ export async function removeMember(gid, id) {
   const g = Store.group(gid);
   const m = g?.members[id];
   if (!m || !isAdmin(g)) return;
-  delete g.members[id];
+  delete g.members[id]; delete g.pins?.[id];
   if (m.pub) g.removed[id] = m.pub;
   g.invite = Crypto.randomHex(8); // les anciens liens ne marchent plus
   g.rk = null;                    // ni l'ancienne clé radio
@@ -556,6 +612,7 @@ async function _onRoster(id, f) {
   const env = {};
   for (const [mid, e] of _entries(f.env)) if (PEER_ID.test(mid) && typeof e === 'string') env[mid] = e;
   Object.assign(g, { admin: f.admin, members: next, left: {}, roster: { v: f.v, env } });
+  for (const a of Object.keys(g.pins || {})) if (a !== _me.id && !next[a]) delete g.pins[a];
   Object.assign(g, _settings(list));
   g.rk = /^[0-9a-f]{32}$/.test(list.radio) ? list.radio : null;
   if (_clean(list.name)) g.name = _clean(list.name);
