@@ -110,6 +110,16 @@ export function isSafeImage(src) {
   return typeof src === 'string' && src.length < 8_000_000 && SAFE_IMAGE.test(src);
 }
 
+// Message vocal : « data:audio/mp4;d=<secondes>;base64,… ». La nature du message se lit dans
+// son texte chiffré : ni un porteur ni un champ en clair ne peut la changer.
+const SAFE_VOICE = /^data:audio\/(mp4|webm|ogg);d=(\d{1,3});base64,([A-Za-z0-9+/]+=*)$/;
+export const isVoice = t => typeof t === 'string' && t.startsWith('data:audio/');
+/** { mime, seconds, data } ou null si le format n'est pas celui attendu. */
+export function parseVoice(t) {
+  const r = isVoice(t) && t.length < 1_500_000 && SAFE_VOICE.exec(t);
+  return r ? { mime: 'audio/' + r[1], seconds: Number(r[2]), data: r[3] } : null;
+}
+
 export async function deriveSharedKey(ourPrivateKey, theirPubKeyB64) {
   const theirPubKey = await importPub(theirPubKeyB64);
   return crypto.subtle.deriveKey(

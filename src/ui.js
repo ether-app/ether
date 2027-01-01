@@ -3,6 +3,7 @@
 // ═══════════════════════════════════════════════════════════════════
 
 import CONFIG from './config.js';
+import * as Voice from './voice.js';
 
 // ── Screens ───────────────────────────────────────────────────────────
 
@@ -80,6 +81,7 @@ export function openChat({ name, isGroup }) {
   document.getElementById('btn-leave').textContent = isGroup ? 'Quitter' : 'Supprimer';
   document.getElementById('messages').innerHTML = '';
   showScreen('screen-chat');
+  fitInput();
 }
 export function setQuick(on) {
   document.getElementById('quick-bar').hidden = !on;
@@ -279,20 +281,110 @@ export function setPins(list, onRemove) {
   _fitMessages();
 }
 
-let _onPinMsg = null;
-export function setPinHandler(fn) { _onPinMsg = fn; }
-// Toucher un message texte d'un groupe propose de l'épingler
-function _offerPin(el, msg) {
+let _act = {};
+/** { onPin(texte), onReply(msg), onReact(msg, emoji), reactions } */
+export function setMessageActions(a) { _act = a; }
+// Toucher un message propose de réagir, de répondre ou de l'épingler
+function _offerActions(el, msg) {
   el.addEventListener('click', e => {
     if (e.target.closest('a, button') || String(getSelection())) return;
-    const had = el.querySelector('.pin-btn');
-    document.querySelectorAll('.pin-btn').forEach(b => b.remove());
+    const had = el.querySelector('.msg-menu');
+    _closeMenus();
     if (had) return;
-    const b = _el('button', 'pin-btn', '📌 Épingler en haut');
-    b.addEventListener('click', () => { b.remove(); _onPinMsg?.(msg.text); });
-    el.appendChild(b);
-    b.scrollIntoView({ block: 'nearest' });
+    const menu = _el('div', 'msg-menu');
+    for (const r of _act.reactions) {
+      const on = !!el._rx?.some(x => x.mine && x.e === r), b = _el('button', 'rx-btn' + (on ? ' on' : ''), r);
+      b.setAttribute('aria-label', `Réagir ${r}`); b.setAttribute('aria-pressed', String(on));
+      b.addEventListener('click', () => { menu.remove(); _act.onReact(msg, r); });
+      menu.appendChild(b);
+    }
+    const add = (label, fn) => { const b = _el('button', 'pin-btn', label); b.addEventListener('click', () => { menu.remove(); fn(); }); menu.appendChild(b); return b; };
+    add('↩ Répondre', () => _act.onReply(msg)).classList.replace('pin-btn', 'reply-btn');
+    if (msg.to && !msg.isImage && !msg.voice) add('📌 Épingler en haut', () => _act.onPin(msg.text));
+    if (el._rx?.length) menu.appendChild(_el('div', 'rx-who', el._rx.map(x => `${x.e} ${x.who}`).join(' · ')));
+    el.appendChild(menu);
+    menu.scrollIntoView({ block: 'nearest' });
   });
+}
+const _closeMenus = () => document.querySelectorAll('.msg-menu').forEach(b => b.remove());
+
+/** list : [{ e, who, mine }] */
+export function setReactions(id, list) {
+  const el = document.querySelector(`#messages [data-id="${CSS.escape(id)}"]`);
+  if (el) _drawReactions(el, list);
+}
+function _drawReactions(el, list) {
+  el._rx = list;
+  el.querySelector('.rx')?.remove();
+  if (!list.length) return;
+  const box = document.getElementById('messages'), low = _isLow(box), row = _el('div', 'rx');
+  for (const e of new Set(list.map(x => x.e))) {
+    const same = list.filter(x => x.e === e), s = _el('span', same.some(x => x.mine) ? 'on' : '', e + (same.length > 1 ? ' ' + same.length : ''));
+    s.title = same.map(x => x.who).join(', ');
+    row.appendChild(s);
+  }
+  el.insertBefore(row, el.querySelector('.msg-ttl'));
+  if (low) box.scrollTop = box.scrollHeight;
+}
+
+/** quote : { who, text } ou null */
+export function setReply(quote) {
+  document.getElementById('reply-bar').hidden = !quote;
+  document.getElementById('reply-text').textContent = quote ? `${quote.who} : ${quote.text}` : '';
+  fitInput();
+  if (quote) document.getElementById('msg-input').focus();
+}
+
+function _quoteEl(q) {
+  const b = _el('button', 'quote');
+  if (!q.id) { b.appendChild(_el('span', '', 'Message effacé')); return b; }
+  b.append(_el('span', 'quote-who', q.who), _el('span', '', q.text));
+  b.addEventListener('click', () => {
+    const o = document.querySelector(`#messages [data-id="${CSS.escape(q.id)}"]`);
+    if (!o) return;
+    o.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    o.classList.add('flash'); setTimeout(() => o.classList.remove('flash'), 1200);
+  });
+  return b;
+}
+
+// ── Saisie ────────────────────────────────────────────────────────────
+
+const _isLow = box => box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+let _canRecord = false;
+export function allowVoice(on) { _canRecord = on; fitInput(); }
+
+/** Hauteur de la case selon le texte ; micro si elle est vide, envoi sinon. */
+export function fitInput() {
+  const input = document.getElementById('msg-input'), box = document.getElementById('messages');
+  const mic = _canRecord && !input.value.trim();
+  document.getElementById('btn-mic').hidden  = !mic;
+  document.getElementById('btn-send').hidden = mic;
+  document.getElementById('btn-mic').disabled = input.disabled;
+  if (!input.offsetHeight) return; // écran caché : rien à mesurer
+  const low = _isLow(box);
+  input.style.height = '0';
+  input.style.height = Math.min(Math.max(input.scrollHeight + 2, 44), 124) + 'px';
+  document.getElementById('screen-chat').style.setProperty('--low', document.querySelector('.chat-bottom').offsetHeight + 'px');
+  if (low) box.scrollTop = box.scrollHeight;
+}
+addEventListener('resize', fitInput);
+
+/** seconds null : ferme la barre d'enregistrement. */
+export function setRecording(seconds, done) {
+  document.getElementById('rec-bar').hidden = seconds === null;
+  if (seconds !== null) document.getElementById('rec-time').textContent = `${done ? 'Prêt à envoyer' : '🔴 J\'écoute'} · ${_clock(seconds)}`;
+}
+const _clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+
+function _voiceEl(msg) {
+  const row = _el('div', 'voice'), b = _el('button', 'voice-btn', '▶'), line = _el('div', 'voice-line'), bar = document.createElement('i');
+  const label = on => { b.textContent = on ? '❚❚' : '▶'; b.setAttribute('aria-label', on ? 'Pause' : 'Écouter le message vocal'); };
+  const show = (part, on) => { bar.style.width = part * 100 + '%'; label(on); };
+  label(false); line.appendChild(bar);
+  b.addEventListener('click', () => Voice.toggle(msg.text, show).catch(() => sysMsg('Ce vocal ne peut pas être lu sur cet appareil.')));
+  row.append(b, line, _el('span', 'voice-time', _clock(msg.voice)));
+  return row;
 }
 
 export function alertToast(text) { _toast(text, 'toast', 6000); }
@@ -365,6 +457,7 @@ function _appendMsg(msg, scroll) {
   el.dataset.ts   = msg.ts;
   el._delivery    = msg.delivery || '';
   if (msg.who) el.appendChild(_el('div', 'msg-from', msg.who));
+  if (msg.quote) { el.appendChild(_quoteEl(msg.quote)); el._quoteEnd = msg.quote.expires; }
 
   if (msg.isImage && !_SAFE_IMG.test(msg.text || '')) {
     const txt = document.createElement('div');
@@ -376,6 +469,8 @@ function _appendMsg(msg, scroll) {
     img.className = 'msg-img';
     img.loading   = 'lazy';
     el.appendChild(img);
+  } else if (msg.voice) {
+    el.appendChild(_voiceEl(msg));
   } else {
     const txt     = document.createElement('div');
     txt.className = 'msg-text';
@@ -398,7 +493,8 @@ function _appendMsg(msg, scroll) {
 
   if (scroll && !later) box.scrollTop = box.scrollHeight;
   if (msg.burn) _setupBurn(el, msg);
-  if (msg.to && !msg.isImage) _offerPin(el, msg);
+  if (!msg.burn) _offerActions(el, msg);
+  if (msg.rx?.length) _drawReactions(el, msg.rx);
   _tickTTL(el, msg);
 }
 
@@ -406,6 +502,7 @@ function _tickTTL(el, msg) {
   const ttlEl = el.querySelector('.msg-ttl');
   const tick  = () => {
     if (!el.isConnected) return; // conversation fermée
+    if (el._quoteEnd < Date.now()) { el._quoteEnd = undefined; el.querySelector('.quote')?.replaceWith(_quoteEl({})); } // une citation disparaît avec son message
     const left = msg.expires - Date.now();
     if (left <= 0)         { el.classList.add('gone'); setTimeout(() => el.remove(), 900); return; }
     if (left < msg.ttl * 0.1 && !el._label) el.classList.add('soon');

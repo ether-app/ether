@@ -5,6 +5,8 @@
 //  conversation (`conv` = identifiant du contact ou du groupe).
 // ═══════════════════════════════════════════════════════════════════
 
+import { isVoice } from './crypto.js';
+
 const KEY = 'ether_state';
 const MAX_PER_CONV = 500;
 
@@ -36,18 +38,19 @@ export function setVault(write) {
 }
 
 /** État à enregistrer, en texte. */
-export function snapshot(noPhotos = false) {
+export function snapshot(drop = 0) { // 1 : sans les photos, 2 : sans les vocaux non plus
   // Jamais écrits : les messages à lecture unique, et les copies chiffrées de
-  // photos destinées aux autres membres (trop lourdes pour localStorage).
-  const light = _s.msgs.filter(m => !m.burn).map(m => (m.isImage && m.env ? { ...m, env: undefined } : m));
-  return JSON.stringify({ ..._s, msgs: noPhotos ? light.filter(m => !m.isImage) : light });
+  // photos et de vocaux destinées aux autres membres (trop lourdes pour localStorage).
+  const light = _s.msgs.filter(m => !m.burn).map(m => ((m.isImage || isVoice(m.text)) && m.env ? { ...m, env: undefined } : m));
+  return JSON.stringify({ ..._s, msgs: light.filter(m => !(drop && m.isImage) && !(drop > 1 && isVoice(m.text))) });
 }
 
 export function save() {
   if (_ephemeral) return;
   if (_vault) { _vault(snapshot); return; }
-  try { localStorage.setItem(KEY, snapshot()); }
-  catch { try { localStorage.setItem(KEY, snapshot(true)); } catch {} } // quota dépassé : les photos restent en mémoire
+  for (const drop of [0, 1, 2]) { // quota dépassé : photos puis vocaux restent en mémoire
+    try { localStorage.setItem(KEY, snapshot(drop)); return; } catch {}
+  }
 }
 
 export function purge() {

@@ -78,12 +78,32 @@ async function _unwrap(pub, env, ctx) {
   return Crypto.decrypt(await Crypto.mixedKey(_me, pub, await Crypto.importTemp(k.jwk), temp, 'ether-env'), d, `${ctx}${v}~${i}~${temp}`);
 }
 
+// ── Capacités ─────────────────────────────────────────────────────────
+// Une version d'avant la v1.10 refuserait un vocal puis le redemanderait sans fin :
+// on n'en propose qu'aux appareils qui disent savoir les lire.
+
+const _hears = new Set();
+const _tooNew = (id, m) => Crypto.isVoice(m.text) && !_hears.has(id);
+
+/** Personnes reliées dont l'application ne sait pas lire les vocaux. */
+export const deafTo = conv => (Store.group(conv) ? Object.keys(Store.group(conv).members) : [conv])
+  .filter(id => Peer.isLinked(id) && !_hears.has(id));
+
+async function _onCan(id, f) {
+  if (f.voice !== 1 || _hears.has(id)) return;
+  _hears.add(id);
+  for (const m of Store.messages(id)) if (Crypto.isVoice(m.text) && m.from === _me.id && !m.have.includes(id)) await _sendDirect(m);
+  for (const g of Store.groups()) if (g.members[id] && Store.messages(g.gid).some(m => Crypto.isVoice(m.text))) await _sendSync(g, id);
+}
+
 export async function onLink(id, name) {
+  await Peer.send(id, { t: 'can', voice: 1 });
   await _sendKey(id);
   _rename(id, _clean(name));
   if (Store.contact(id) && !Store.contact(id).gone) {
     await Peer.send(id, { t: 'contact' });
     for (const m of Store.messages(id)) if (m.from === _me.id && !m.burn && !m.have.includes(id)) await _sendDirect(m);
+    for (const m of Store.messages(id)) if (m.rx?.[_me.id]) await _sendRx(null, m, _me.id, id);
   }
   for (const g of Store.groups()) {
     if (g.members[id]) {
@@ -131,6 +151,8 @@ export async function onFrame(id, f) {
     case 'radio':   return _cb.onRadio?.(id, f);
     case 'leave':   return _onLeave(id, f);
     case 'pin':     return _onPin(id, f);
+    case 'rx':      return _onRx(id, f);
+    case 'can':     return _onCan(id, f);
   }
 }
 
@@ -160,19 +182,19 @@ function _ensureContact(id) {
   _cb.onPresence();
 }
 
-function _newMessage(conv, text, isImage) {
+function _newMessage(conv, text, isImage, re) {
   const limit = Store.group(conv)?.ttl || CONFIG.TTL.text;
   const ttl = isImage ? Math.min(CONFIG.TTL.image, limit) : limit;
   const ts  = Date.now();
-  return { id: crypto.randomUUID(), conv, from: _me.id, text, isImage, ts, ttl, expires: ts + ttl, have: [] };
+  return { id: crypto.randomUUID(), conv, from: _me.id, text, isImage, ts, ttl, expires: ts + ttl, have: [], ...(re ? { re } : {}) };
 }
 
-const _sendDirect = m => Peer.send(m.conv, { t: 'dm', id: m.id, text: m.text, img: m.isImage, ts: m.ts, ttl: m.ttl, burn: !!m.burn });
+const _sendDirect = async m => _tooNew(m.conv, m) ? undefined : Peer.send(m.conv, { t: 'dm', id: m.id, text: m.text, img: m.isImage, ts: m.ts, ttl: m.ttl, burn: !!m.burn, re: m.re });
 
 /** Envoie, ou garde pour plus tard si le contact est absent. */
-export async function sendDirect(peerId, text, isImage, burn) {
+export async function sendDirect(peerId, text, isImage, burn, re) {
   if (Store.contact(peerId)?.gone) throw new Error('ce contact a supprimé la conversation');
-  const m = _newMessage(peerId, text, isImage);
+  const m = _newMessage(peerId, text, isImage, re);
   if (burn) {
     if (!Peer.isLinked(peerId)) throw new Error('la lecture unique demande que ton contact soit en ligne');
     m.burn = true;
@@ -189,7 +211,7 @@ function _validBody(f) {
   return MSG_ID.test(f.id) && Number.isFinite(f.ts) && f.ttl > 0 && f.ttl <= Math.max(...CONFIG.GROUP_TTL);
 }
 function _validText(text, isImage) {
-  return typeof text === 'string' && (isImage ? Crypto.isSafeImage(text) : text.length <= 20_000);
+  return typeof text === 'string' && (isImage ? Crypto.isSafeImage(text) : Crypto.isVoice(text) ? !!Crypto.parseVoice(text) : text.length <= 20_000);
 }
 const _expiry = f => Math.min(f.ts, Date.now()) + f.ttl;
 
@@ -198,7 +220,7 @@ async function _onDirect(id, f) {
   _ensureContact(id);
   if (!Store.message(f.id) && _expiry(f) > Date.now()) {
     const m = { id: f.id, conv: id, from: id, text: f.text, isImage: f.img === true, ts: f.ts, ttl: f.ttl,
-                expires: _expiry(f), have: [], ...(f.burn === true ? { burn: true } : {}) };
+                expires: _expiry(f), have: [], ...(f.burn === true ? { burn: true } : {}), ...(MSG_ID.test(f.re) ? { re: f.re } : {}) };
     Store.addMessage(m);
     _cb.onMessage(m);
   }
@@ -265,11 +287,14 @@ function _sendSync(g, to) {
   for (const [id, m] of Object.entries(g.members)) if (m.pub) members[id] = { pub: m.pub, name: m.name };
   const have = {};
   for (const m of Store.messages(g.gid)) {
+    if (_tooNew(to, m)) continue;
     if (m.from === to || m.to.includes(to)) have[m.id] = { f: m.from, h: [...new Set([_me.id, m.from, ...m.have])] };
   }
   return Peer.send(to, { t: 'sync', gid: g.gid, name: g.pending ? null : g.name, members, have,
                          ids: Store.messages(g.gid).map(m => m.id),
                          pins: Object.fromEntries(Object.entries(g.pins || {}).map(([a, p]) => [a, p.v])),
+                         rx: Object.fromEntries(Store.messages(g.gid).filter(m => m.rx).map(m =>
+                           [m.id, Object.fromEntries(Object.entries(m.rx).map(([a, r]) => [a, r.v]))])),
                          rv: g.roster?.v || 0, code: g.pending ? g.code : undefined });
 }
 
@@ -351,6 +376,12 @@ async function _onSync(id, f) {
   if (f.pins && typeof f.pins === 'object') for (const [a, p] of Object.entries(g.pins || {})) {
     if (a !== id && p.v > (Number(f.pins[a]) || 0)) await _sendPin(g, a, id);
   }
+  // Réactions plus récentes que les siennes (champ absent avant la v1.10)
+  if (held && f.rx && typeof f.rx === 'object') for (const m of Store.messages(g.gid)) {
+    if (m.rx && held.has(m.id)) for (const [a, r] of Object.entries(m.rx)) {
+      if (a !== id && r.v > (Number(f.rx[m.id]?.[a]) || 0)) await _sendRx(g, m, a, id);
+    }
+  }
   if (changed) { Store.save(); _announce(g); }
 }
 
@@ -367,18 +398,32 @@ async function _envelopes(g, m) {
   return env;
 }
 
-async function _sendGroupMsg(g, m, to) {
-  const env = await _envelopes(g, m);
-  if (!env[to]) return; // enveloppe non conservée (photo après un redémarrage)
-  await Peer.send(to, { t: 'gm', gid: g.gid, id: m.id, from: m.from, ts: m.ts, ttl: m.ttl, img: m.isImage, to: m.to, env });
+// Réponse : l'identifiant du message cité, chiffré à part pour que les versions
+// d'avant la v1.10 affichent simplement le texte. Un porteur peut l'ôter, pas le changer.
+// Ni extrait ni prénom : une citation ne doit pas faire survivre un message effacé.
+const _reSeal = (m, to) => JSON.stringify(['re', m.conv, m.id, m.from, to]);
+async function _reEnvelopes(g, m) {
+  if (m.from !== _me.id || !m.re) return m.renv;
+  const env = {};
+  for (const id of m.to) if (g.members[id]?.pub) env[id] = await _wrap(id, g.members[id].pub, m.re, _reSeal(m, id));
+  return env;
 }
 
-export async function sendGroup(gid, text, isImage) {
+async function _sendGroupMsg(g, m, to) {
+  if (_tooNew(to, m)) return;
+  const env = await _envelopes(g, m);
+  if (!env[to]) return; // enveloppe non conservée (photo ou vocal après un redémarrage)
+  // Un vocal est lourd : on ne confie à porter que les copies des absents
+  if (Crypto.isVoice(m.text)) for (const x of Object.keys(env)) if (x !== to && m.from === _me.id && Peer.isLinked(x) && _hears.has(x)) delete env[x];
+  await Peer.send(to, { t: 'gm', gid: g.gid, id: m.id, from: m.from, ts: m.ts, ttl: m.ttl, img: m.isImage, to: m.to, env, re: await _reEnvelopes(g, m) });
+}
+
+export async function sendGroup(gid, text, isImage, re) {
   const g  = Store.group(gid);
   if (_muted(g, _me.id, Date.now())) throw new Error('seul l\'administrateur écrit dans ce groupe');
   const to = Object.keys(g.members).filter(id => g.members[id].pub).sort();
   if (!to.length) throw new Error('personne n\'a encore rejoint le groupe');
-  const m = { ..._newMessage(gid, text, isImage), to };
+  const m = { ..._newMessage(gid, text, isImage, re), to };
   Store.addMessage(m);
   // En arrière-plan : une photo lente vers l'un ne bloque pas les autres
   for (const id of to) if (Peer.isLinked(id)) _sendGroupMsg(g, m, id).catch(() => {});
@@ -407,6 +452,10 @@ async function _onGroupMsg(id, f) {
               expires: _expiry(f), to: f.to, have: [] };
   try { m.text = await _unwrap(author.pub, f.env[_me.id], _seal(m, _me.id)); }
   catch { return; } // enveloppe abîmée ou falsifiée par le porteur
+  if (typeof f.re?.[_me.id] === 'string') {
+    try { const re = await _unwrap(author.pub, f.re[_me.id], _reSeal(m, _me.id)); if (MSG_ID.test(re)) m.re = re; } catch {}
+    m.renv = Object.fromEntries(Object.entries(f.re).filter(([x, e]) => f.to.includes(x) && x !== _me.id && typeof e === 'string'));
+  }
   if (!_validText(m.text, m.isImage) || Store.message(f.id)) return;
 
   m.env = {};
@@ -467,6 +516,54 @@ async function _onPin(id, f) {
   for (const x of Object.keys(g.members)) if (x !== id && x !== f.from && Peer.isLinked(x)) _sendPin(g, f.from, x).catch(() => {});
 }
 
+// ── Réactions ─────────────────────────────────────────────────────────
+// Une par personne et par message, effacée avec lui. Même principe que les épingles :
+// chiffrée pour chacun, portée aux absents, modifiable par son seul auteur.
+
+export const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+const _rxSeal = (g, mid, from, to, v) => JSON.stringify(['rx', g.gid, mid, from, to, v]);
+
+/** Réagit, ou retire sa réaction si c'est déjà la même. */
+export async function react(mid, e) {
+  const m = Store.message(mid), g = m && Store.group(m.conv);
+  if (!m || !REACTIONS.includes(e)) return;
+  const old = m.rx?.[_me.id];
+  (m.rx ||= {})[_me.id] = { e: old?.e === e ? '' : e, v: Math.max(Date.now(), (old?.v || 0) + 1) };
+  Store.save(); _cb.onReact?.(m);
+  for (const id of g ? Object.keys(g.members) : [m.conv]) if (Peer.isLinked(id)) _sendRx(g, m, _me.id, id).catch(() => {});
+}
+
+async function _sendRx(g, m, from, to) {
+  const r = m.rx[from];
+  if (!g) return Peer.send(to, { t: 'rx', id: m.id, e: r.e, v: r.v });
+  let env = r.env;
+  if (from === _me.id) {
+    env = {};
+    for (const [id, x] of Object.entries(g.members)) if (x.pub) env[id] = await _wrap(id, x.pub, r.e, _rxSeal(g, m.id, from, id, r.v));
+  }
+  if (env?.[to]) await Peer.send(to, { t: 'rx', gid: g.gid, id: m.id, from, v: r.v, env });
+}
+
+async function _onRx(id, f) {
+  const m = MSG_ID.test(f.id) && Store.message(f.id);
+  if (!m || !Number.isSafeInteger(f.v)) return;
+  const from = f.gid ? f.from : id, newer = () => f.v > (m.rx?.[from]?.v || 0);
+  const g = f.gid ? Store.group(f.gid) : null;
+  if (m.conv !== (f.gid || id) || from === _me.id || !newer()) return;
+  const r = { e: f.e, v: f.v };
+  if (f.gid) {
+    if (!g?.members[id] || !g.members[from]?.pub) return;
+    try { r.e = await _unwrap(g.members[from].pub, f.env[_me.id], _rxSeal(g, m.id, from, _me.id, f.v)); }
+    catch { return; } // abîmée, ou pas écrite par `from`
+    r.env = {};
+    for (const [x, e] of _entries(f.env)) if (PEER_ID.test(x) && x !== _me.id && typeof e === 'string') r.env[x] = e;
+  }
+  if ((r.e !== '' && !REACTIONS.includes(r.e)) || !newer()) return;
+  (m.rx ||= {})[from] = r;
+  Store.save(); _cb.onReact?.(m);
+  if (g) for (const x of Object.keys(g.members)) if (x !== id && x !== from && Peer.isLinked(x)) _sendRx(g, m, from, x).catch(() => {});
+}
+
 // ── Transmettre les messages d'avant l'arrivée d'un membre ────────────
 // Décision explicite d'un membre. Contrairement aux enveloppes, l'auteur n'a
 // rien chiffré pour le nouveau : celui-ci doit croire le transmetteur sur
@@ -479,14 +576,14 @@ const _arrivesAlone = (g, m, id) => m.to.includes(id) && m.from !== id
 /** Messages que `id` n'a pas et ne recevra pas tout seul. */
 export function missingFor(gid, id) {
   const g = Store.group(gid);
-  return Store.messages(gid).filter(m => m.lacks?.includes(id) && !_arrivesAlone(g, m, id));
+  return Store.messages(gid).filter(m => m.lacks?.includes(id) && !_tooNew(id, m) && !_arrivesAlone(g, m, id));
 }
 
 /** Envoie ces messages à `id`. Renvoie le nombre réellement reçu. */
 export async function sharePast(gid, id) {
   const list = missingFor(gid, id);
   for (const m of list) {
-    await Peer.send(id, { t: 'past', gid, id: m.id, from: m.from, text: m.text, img: m.isImage, ts: m.ts, ttl: m.ttl });
+    await Peer.send(id, { t: 'past', gid, id: m.id, from: m.from, text: m.text, img: m.isImage, ts: m.ts, ttl: m.ttl, re: m.re });
   }
   for (let i = 0; i < 60 && list.some(m => m.lacks.includes(id)) && Peer.isLinked(id); i++) {
     await new Promise(ok => setTimeout(ok, 250));
@@ -500,7 +597,7 @@ async function _onPast(id, f) {
   if (!PEER_ID.test(f.from) || _muted(g, f.from, f.ts)) return;
   if (!Store.message(f.id) && _expiry(f) > Date.now()) {
     const m = { id: f.id, conv: g.gid, from: f.from, text: f.text, isImage: f.img === true, ts: f.ts, ttl: f.ttl,
-                expires: _expiry(f), to: [], have: [], via: id };
+                expires: _expiry(f), to: [], have: [], via: id, ...(MSG_ID.test(f.re) ? { re: f.re } : {}) };
     Store.addMessage(m);
     _cb.onMessage(m);
     _announce(g); // les autres n'ont plus à le proposer

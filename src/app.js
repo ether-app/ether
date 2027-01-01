@@ -9,12 +9,14 @@ import * as Vault  from './vault.js';
 import * as Peer   from './peer.js';
 import * as Sync   from './sync.js';
 import * as UI     from './ui.js';
+import * as Voice  from './voice.js';
 
 const $ = id => document.getElementById(id);
 
 let _identity = null;
 let _open     = null;  // conversation affichée
 let _burn     = false; // lecture unique pour les prochains envois
+let _re       = null;  // message auquel on répond
 let _code     = null;  // code de sécurité affiché
 
 // ── Liens d'invitation ────────────────────────────────────────────────
@@ -69,6 +71,7 @@ async function main() {
       UI.alertToast(text || `L'administrateur t'a retiré du groupe « ${g.name} ».`);
     },
     onBurned:   m => { if (_open === m.conv) UI.burnMessage(m.id); },
+    onReact:    m => { if (_open === m.conv) UI.setReactions(m.id, _reactions(m)); },
     onRadio:    (id, f) => _radio?.onFrame(id, f),
     onSent:     (g, m) => _radio?.outgoing(g, m).catch(e => console.warn('[radio]', e?.message)),
   });
@@ -208,12 +211,19 @@ function _delivery(m) {
   return n ? `✓ reçu ${n}/${m.to.length}` : 'en attente';
 }
 
+const _voiceS = m => Crypto.parseVoice(m.text)?.seconds;
+const _who = id => (id === _identity.id ? 'Toi' : _nameOf(id));
+const _reactions = m => Object.entries(m.rx || {}).filter(([, r]) => r.e).map(([id, r]) => ({ e: r.e, who: _who(id), mine: id === _identity.id }));
+const _quote = m => (m && m.expires > Date.now() && !m.burn
+  ? { id: m.id, who: _who(m.from), expires: m.expires, text: m.isImage ? '📷 Photo' : _voiceS(m) ? '🎤 Message vocal' : m.text.slice(0, 120) } : {});
+
 function _view(m) {
-  const mine = m.from === _identity.id;
-  return { ...m, mine, delivery: _delivery(m), who: (mine && !m.via) || !m.to ? '' : (mine ? 'Toi' : _nameOf(m.from)) + (m.via && m.via !== m.from ? ` · transmis par ${_nameOf(m.via)}` : '') + (m.radio ? ' · 📡 radio' : '') };
+  const mine = m.from === _identity.id, re = m.re && Store.message(m.re);
+  return { ...m, mine, voice: _voiceS(m), rx: _reactions(m), quote: m.re ? _quote(re?.conv === m.conv ? re : null) : null, delivery: _delivery(m), who: (mine && !m.via) || !m.to ? '' : (mine ? 'Toi' : _nameOf(m.from)) + (m.via && m.via !== m.from ? ` · transmis par ${_nameOf(m.via)}` : '') + (m.radio ? ' · 📡 radio' : '') };
 }
 
 function _home() {
+  _quiet();
   _open = null;
   UI.showScreen('screen-home');
   _refresh();
@@ -226,6 +236,7 @@ function _refresh() {
     const g = Store.group(_open), mute = !!g && !Sync.canWrite(g);
     $('msg-input').disabled = mute;
     $('msg-input').placeholder = mute ? `Seul ${_nameOf(g.admin)} peut écrire ici` : 'Message...';
+    UI.fitInput();
     _refreshSafety();
     _refreshPins();
     _refreshPast();
@@ -242,7 +253,11 @@ function _refresh() {
   UI.renderConversations([...Store.groups().map(g => row(g.gid)), ...Store.contacts().map(c => row(c.id))], _openConv);
 }
 
+// Changement d'écran : ni enregistrement ni lecture en cours
+function _quiet() { Voice.cancel(); Voice.stop(); UI.setRecording(null); _reply(null); }
+
 function _openConv(conv) {
+  _quiet();
   _open = conv;
   _burn = false; UI.setBurnMode(false);
   Store.setUnread(conv, 0);
@@ -424,7 +439,14 @@ function _wireGroup() {
 function _wireChat() {
   $('btn-chat-back').addEventListener('click', _home);
   $('btn-send').addEventListener('click', _sendMsg);
-  $('msg-input').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); _sendMsg(); } });
+  // Clavier : Entrée envoie, Maj + Entrée va à la ligne. Écran tactile : Entrée va à la ligne.
+  const touch = matchMedia('(pointer: coarse)').matches;
+  $('msg-input').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch) { e.preventDefault(); _sendMsg(); }
+  });
+  $('msg-input').addEventListener('input', UI.fitInput);
+  $('btn-reply-cancel').addEventListener('click', () => _reply(null));
+  _wireVoice();
   $('btn-photo').addEventListener('click', () => $('photo-input').click());
   $('photo-input').addEventListener('change', _sendPhoto);
 
@@ -450,7 +472,7 @@ function _wireChat() {
   });
   $('btn-safety-toggle').addEventListener('click', UI.toggleSafetyDetail);
 
-  UI.setPinHandler(_pin);
+  UI.setMessageActions({ reactions: Sync.REACTIONS, onPin: _pin, onReply: _reply, onReact: (m, e) => Sync.react(m.id, e).catch(() => {}) });
   $('btn-past-yes').addEventListener('click', _sharePast);
   $('btn-past-no').addEventListener('click', () => { _pastRefused.add(_open + _pastTarget); _refreshPast(); });
 
@@ -461,8 +483,44 @@ function _wireChat() {
   });
 }
 
+function _reply(m) {
+  _re = m ? { id: m.id, conv: m.conv } : null;
+  UI.setReply(m && _quote(Store.message(m.id)));
+}
+
+// ── Messages vocaux ───────────────────────────────────────────────────
+
+function _wireVoice() {
+  UI.allowVoice(Voice.isSupported());
+  $('btn-mic').addEventListener('click', async () => {
+    if (_burn) { UI.sysMsg('Pas de vocal en lecture unique : désactive 🔥 pour en envoyer un.'); return; }
+    UI.setQuick(false);
+    try { await Voice.start((s, done) => { UI.setRecording(s, done); if (s === null) UI.sysMsg('Cet appareil n\'arrive pas à enregistrer.'); }); }
+    catch (e) {
+      UI.setRecording(null);
+      UI.sysMsg(e?.name === 'NotAllowedError' ? 'Micro refusé : autorise-le pour ÉTHER dans les réglages.' : 'Micro indisponible sur cet appareil.');
+    }
+  });
+  $('btn-rec-cancel').addEventListener('click', () => { Voice.cancel(); UI.setRecording(null); });
+  $('btn-rec-send').addEventListener('click', async () => {
+    const conv = _open;
+    try {
+      const text = await Voice.finish();
+      UI.setRecording(null);
+      if (!text) { UI.sysMsg('Vocal trop court.'); return; }
+      await _send(conv, text, false);
+      const deaf = Sync.deafTo(conv).map(_nameOf);
+      if (deaf.length && _open === conv) UI.sysMsg(`${deaf.join(', ')} : ÉTHER à mettre à jour pour recevoir les vocaux.`);
+    } catch (err) { UI.setRecording(null); UI.sysMsg('Vocal non envoyé : ' + err.message + '.'); }
+  });
+  // App quittée : le micro se coupe, l'enregistrement reste prêt à envoyer
+  document.addEventListener('visibilitychange', () => { if (document.hidden) Voice.halt(); });
+}
+
 async function _send(conv, text, isImage) {
-  const m = Store.group(conv) ? await Sync.sendGroup(conv, text, isImage) : await Sync.sendDirect(conv, text, isImage, _burn);
+  const re = _re?.conv === conv ? _re.id : undefined;
+  if (re) _reply(null);
+  const m = Store.group(conv) ? await Sync.sendGroup(conv, text, isImage, re) : await Sync.sendDirect(conv, text, isImage, _burn, re);
   if (_open === conv) UI.renderMessage(_view(m));
 }
 
@@ -470,9 +528,9 @@ async function _sendMsg() {
   const input = $('msg-input');
   const text  = input.value.trim();
   if (!text) return;
-  input.value = ''; // tout de suite : un double appui n'envoie pas deux fois
+  input.value = ''; UI.fitInput(); // tout de suite : un double appui n'envoie pas deux fois
   try { await _send(_open, text, false); }
-  catch (err) { input.value = text; UI.sysMsg('Non envoyé : ' + err.message + '.'); }
+  catch (err) { input.value = text; UI.fitInput(); UI.sysMsg('Non envoyé : ' + err.message + '.'); }
 }
 
 function _sendPosition() {

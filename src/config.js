@@ -26,6 +26,8 @@ const CONFIG = {
   GROUP_TTL: [1, 24, 72, 168].map(h => h * 60 * 60 * 1000),  // 1 h, 24 h, 3 j, 7 j
   GROUP_MAX: [10, 25],
 
+  VOICE_MAX_S:      60,    // durée max d'un message vocal
+  VOICE_BITS:       24_000,
   PHOTO_MAX_PX:     1024,  // résolution max avant compression
   PHOTO_QUALITY:    0.72,  // qualité JPEG
 
@@ -33,7 +35,7 @@ const CONFIG = {
   // tant qu'ils n'ont pas été essayés avec de vrais boîtiers. Voir docs/CHEMINS.md
   RADIO: false,
 
-  VERSION: '1.9.0',
+  VERSION: '1.10.0',
 };
 
 export default CONFIG;

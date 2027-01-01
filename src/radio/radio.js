@@ -75,7 +75,7 @@ async function _launch(g, blob) {
 
 /** Message de groupe envoyé : prend un chemin de secours si quelqu'un manque. */
 export async function outgoing(g, m) {
-  if (!g.rk || m.isImage || !_away(g).length) return;
+  if (!g.rk || m.isImage || Crypto.isVoice(m.text) || !_away(g).length) return;
   let blob;
   try { blob = await Packet.seal(_me, await Packet.groupKey(g.gid, g.rk), _pubs(g), m); }
   catch { return; } // trop long : il attendra Internet
