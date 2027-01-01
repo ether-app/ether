@@ -156,11 +156,21 @@
       <button class="quick" id="btn-position">📍 Ma position</button>
     </div>
     <div class="chat-bottom">
+      <div id="reply-bar" class="reply-bar" hidden>
+        <span id="reply-text"></span>
+        <button id="btn-reply-cancel" class="chat-btn" aria-label="Ne plus répondre à ce message">✕</button>
+      </div>
       <button id="btn-photo" class="btn-icon-chat" title="Photo" aria-label="Envoyer une photo">📷</button>
       <button id="btn-burn" class="btn-icon-chat" title="Lecture unique : le message est détruit après lecture" aria-label="Lecture unique" aria-pressed="false">🔥</button>
       <button id="btn-quick" class="btn-icon-chat" title="Messages rapides" aria-label="Messages rapides" aria-expanded="false">⚡</button>
-      <input id="msg-input" type="text" placeholder="Message..." class="msg-input" autocomplete="off" aria-label="Message">
-      <button id="btn-send" class="btn-send" aria-label="Envoyer">↑</button>
+      <textarea id="msg-input" rows="1" maxlength="20000" placeholder="Message..." class="msg-input" autocomplete="off" aria-label="Message"></textarea>
+      <button id="btn-mic" class="btn-send" aria-label="Enregistrer un message vocal">🎤</button>
+      <button id="btn-send" class="btn-send" aria-label="Envoyer" hidden>↑</button>
+      <div id="rec-bar" class="rec-bar" hidden>
+        <button id="btn-rec-cancel" class="chat-btn">Annuler</button>
+        <span id="rec-time" role="status"></span>
+        <button id="btn-rec-send" class="btn-send" aria-label="Envoyer le message vocal">↑</button>
+      </div>
     </div>
     <input id="photo-input" type="file" accept="image/*" hidden>
   </div>

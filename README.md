@@ -76,6 +76,8 @@ Penser à incrémenter `VERSION` dans `sw.js` (et `config.js`) pour forcer la mi
 | Anti-interception | ID = empreinte de la clé (vérifié automatiquement) + code de sécurité comparé de vive voix |
 | Stockage | Aucun serveur ; localStorage avec purge TTL, ou mémoire seule (sans trace). Code d'ouverture facultatif (v1.8) : tout est chiffré, PBKDF2 600 000 tours |
 | Épingles (v1.9) | Un texte par membre en tête de groupe, sept jours. Chiffré pour chaque membre comme un message, porté aux absents, modifiable par son seul auteur |
+| Réponses et réactions (v1.10) | Chiffrées pour chaque membre, portées aux absents. Une réponse ne contient que l'identifiant du message cité : la citation disparaît avec lui |
+| Vocaux (v1.10) | 60 s au plus, effacés comme un texte, chiffrés comme un message. Jamais envoyés à une version qui ne sait pas les lire. Micro coupé dès que l'app passe en arrière-plan |
 | Notifications | « Nouveau message », sans prénom ni contenu |
 | Images | Seules les images incluses dans le message (`data:image/...`) sont affichées |
 
@@ -97,6 +99,7 @@ Audit initial et suivi des corrections : [SECURITY-AUDIT-2026-09-08.md](SECURITY
 
 ### Limites connues
 - **Deux personnes doivent se croiser en ligne** pour qu'un message passe : app fermée = rien n'arrive, et pas de notification push. Le différé fonctionne tant que l'expéditeur, ou un membre du groupe qui porte le message, croise le destinataire avant l'expiration.
+- **Vocaux** : enregistrés en MP4 si possible, sinon WebM. Essayés dans Chromium seulement, **pas encore sur iPhone**. Comme pour les photos, leur copie pour les absents n'est pas enregistrée.
 - **Photos de groupe** : leur copie pour les absents n'est pas enregistrée ; après un redémarrage, seul l'auteur peut les renvoyer.
 - **Administrateur** : un seul par groupe, lié à un appareil, non transférable. Tant qu'un membre n'a pas reçu la nouvelle liste, il peut encore écrire à la personne retirée.
 - **Signalisation** : serveur public `0.peerjs.com` (tiers). Il ne voit pas les messages, mais l'app en dépend.
@@ -108,6 +111,6 @@ Audit initial et suivi des corrections : [SECURITY-AUDIT-2026-09-08.md](SECURITY
 1. **Test réel à trois** sur téléphones, puis correction de ce qui gêne.
 2. **Décision : appli native via Capacitor** (plan : `docs/NATIF.md`) pour avoir l'alerte de capture façon Snapchat (iOS) et le blocage des captures (Android `FLAG_SECURE`, astuce champ sécurisé sur iOS). Coût : Apple 99 €/an, Google 25 € une fois, Xcode, validation App Store.
 3. **Décision : héberger notre signalisation** (Fly.io gratuit recommandé, ou Hostinger) + un relais TURN. Prêt dans `server/`, marche à suivre dans `docs/SERVEUR.md`.
-4. Envoi de fichiers (PDF, documents), puis notes vocales et appels audio/vidéo.
+4. Envoi de fichiers (PDF, documents), puis appels audio/vidéo.
 5. Groupes : second administrateur ou transfert du rôle, code de sécurité entre membres.
 6. Côté business : interroger 5 cibles (avocats, journalistes) avant d'investir davantage.
